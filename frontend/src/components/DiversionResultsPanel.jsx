@@ -1,33 +1,60 @@
 import React from "react";
-import DeploymentPanel from "./DeploymentPanel.jsx";
 
-const vectorColors = ["#059669", "#d97706", "#e11d48", "#475569", "#10b981", "#b45309"];
+function clearTime(minutes) {
+  if (minutes == null) return "Clear time not recorded";
+  if (minutes < 60) return `Cleared in ${Math.max(1, Math.round(minutes))} min`;
+  if (minutes < 48 * 60) return `Cleared in ${(minutes / 60).toFixed(1)} h`;
+  return `Cleared after ${Math.round(minutes / 1440)} days`;
+}
+
+// visiting several incidents in one round: only worth it when there are at least two nearby
+function PatrolCard({ count, result, busy, onGenerate, onClear }) {
+  if (count < 2 && !result) return null;
+  return (
+    <section className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-2">
+      <div className="flex items-center justify-between">
+        <h3 className="text-xs font-bold uppercase tracking-wider text-slate-900">Patrol route</h3>
+        {result && onClear && (
+          <button onClick={onClear} className="text-slate-400 hover:text-slate-700 text-xs">✕</button>
+        )}
+      </div>
+      <p className="text-[11px] text-slate-500">
+        {count} active incidents nearby. One officer can visit them all in the shortest round trip.
+      </p>
+      {!result && (
+        <button
+          onClick={onGenerate}
+          disabled={busy}
+          className="w-full py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition disabled:opacity-50"
+        >
+          {busy ? "Finding the shortest round..." : "Plan patrol route"}
+        </button>
+      )}
+      {result?.status === "success" && (
+        <div className="flex justify-between rounded-lg border border-emerald-200 bg-emerald-50 p-2 text-xs text-emerald-900">
+          <span>{(result.total_distance_m / 1000).toFixed(1)} km</span>
+          <span>about {Math.ceil(result.total_travel_time_s / 60)} min of driving</span>
+        </div>
+      )}
+    </section>
+  );
+}
 
 export default function DiversionResultsPanel({
   status,
   selectedName,
   clusterCount,
-  diversionResult,
-  deploymentResult,
   similarEventsResult,
-  plannedEventResult,
   routeResult,
   patrolRouteResult,
   isGeneratingPatrol,
   onGeneratePatrolRoute,
   error,
-  selectedPathIndex,
-  onSelectPath,
   onClearAll,
-  onClearDeployment,
-  onClearDiversion,
   onClearSimilarEvents,
-  onClearPlannedEvent,
   onClearPatrolRoute,
   onClearPointToPoint,
 }) {
-  const diversions = diversionResult?.diversions || [];
-
   return (
     <div className="space-y-4">
       {/* Header */}
@@ -62,59 +89,19 @@ export default function DiversionResultsPanel({
         </div>
       )}
 
-      {/* Staff & Barricade Recommendations */}
-      <DeploymentPanel
-        recommendation={deploymentResult}
-        patrolRouteResult={patrolRouteResult}
-        isGeneratingPatrol={isGeneratingPatrol}
-        onGeneratePatrolRoute={onGeneratePatrolRoute}
-        onClear={onClearDeployment}
-        onClearPatrolRoute={onClearPatrolRoute}
+      <PatrolCard
+        count={clusterCount}
+        result={patrolRouteResult}
+        busy={isGeneratingPatrol}
+        onGenerate={onGeneratePatrolRoute}
+        onClear={onClearPatrolRoute}
       />
-
-      {/* Planned Event Result */}
-      {plannedEventResult && (
-        <section className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-3">
-          <div className="flex items-center justify-between border-b border-slate-100 pb-2">
-            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-900">Event Risk & Prep</h3>
-            {onClearPlannedEvent && (
-              <button onClick={onClearPlannedEvent} className="text-slate-400 hover:text-slate-700 text-xs">✕</button>
-            )}
-          </div>
-
-          <div className="flex items-center justify-between bg-amber-50/60 border border-amber-200 rounded-xl p-3">
-            <div>
-              <span className="text-[10px] uppercase text-amber-800 font-semibold block">Risk Score</span>
-              <strong className="text-2xl font-mono font-black text-amber-700">
-                {Math.round(plannedEventResult.pre_event_risk_index)} / 100
-              </strong>
-            </div>
-            <div className="text-right">
-              <span className="text-[10px] uppercase text-slate-500 font-semibold block">Set Up Early</span>
-              <span className="text-xs font-bold text-emerald-700 font-mono bg-emerald-50 px-2.5 py-1 rounded border border-emerald-200">
-                {plannedEventResult.deployment_lead_time_hours} Hours Before
-              </span>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-2 gap-2 text-center text-xs">
-            <div className="bg-slate-50 border border-slate-200 rounded-lg p-2">
-              <div className="text-lg font-mono font-bold text-slate-800">{plannedEventResult.recommended_personnel}</div>
-              <div className="text-[9px] text-slate-500 uppercase">Police Needed</div>
-            </div>
-            <div className="bg-slate-50 border border-slate-200 rounded-lg p-2">
-              <div className="text-lg font-mono font-bold text-slate-800">{plannedEventResult.recommended_barricades}</div>
-              <div className="text-[9px] text-slate-500 uppercase">Barricades Needed</div>
-            </div>
-          </div>
-        </section>
-      )}
 
       {/* Point-to-Point Route Result */}
       {routeResult && (
         <section className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-2.5">
           <div className="flex items-center justify-between border-b border-slate-100 pb-2">
-            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-900">Custom Route</h3>
+            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-900">Route around incidents</h3>
             {onClearPointToPoint && (
               <button onClick={onClearPointToPoint} className="text-slate-400 hover:text-slate-700 text-xs">✕</button>
             )}
@@ -122,69 +109,19 @@ export default function DiversionResultsPanel({
 
           {routeResult.status === "success" ? (
             <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3 text-xs text-emerald-800">
-              <span className="font-bold block">✓ Clear Route Found</span>
+              <span className="font-bold block">✓ Route found</span>
               <span className="text-[11px] text-emerald-700">
-                Avoided {routeResult.blockingCount ?? 0} traffic incident(s) along the way.
+                {routeResult.blockingCount
+                  ? `Goes around ${routeResult.blockingCount} active incident${routeResult.blockingCount === 1 ? "" : "s"}.`
+                  : "No active incidents on the way."}
               </span>
             </div>
           ) : (
             <div className="bg-rose-50 border border-rose-200 rounded-xl p-3 text-xs text-rose-700">
-              <span className="font-bold block">⚠ Road Blocked</span>
-              <span className="text-[11px]">No clear alternative route without heavy traffic.</span>
+              <span className="font-bold block">⚠ No way through</span>
+              <span className="text-[11px]">Every route between these points is blocked by an incident.</span>
             </div>
           )}
-        </section>
-      )}
-
-      {/* Alternative  Routes */}
-      {diversionResult && (
-        <section className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-3">
-          <div className="flex items-center justify-between border-b border-slate-100 pb-2">
-            <div>
-              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-900">Alternative Routes (s)</h3>
-              <p className="text-[10px] text-slate-500">
-                {clusterCount} Nearby Incidents · {diversionResult.total_diversions} s Found
-              </p>
-            </div>
-            {onClearDiversion && (
-              <button onClick={onClearDiversion} className="text-slate-400 hover:text-slate-700 text-xs">✕</button>
-            )}
-          </div>
-
-          <div className="space-y-2">
-            {diversions.map((diversion, index) => {
-              const isSuccess = diversion.status === "success";
-              const color = isSuccess ? vectorColors[index % vectorColors.length] : "#e11d48";
-              const isSelected = selectedPathIndex === index;
-
-              return (
-                <div
-                  key={`${diversion.from_road}-${index}`}
-                  onClick={() => onSelectPath(isSelected ? null : index)}
-                  className={`p-3 rounded-xl border text-xs cursor-pointer transition flex items-center justify-between ${
-                    isSelected
-                      ? "bg-slate-50 border-emerald-500 ring-2 ring-emerald-500/20"
-                      : "bg-white border-slate-200 hover:border-slate-300"
-                  }`}
-                >
-                  <div className="flex items-center gap-2.5">
-                    <span className="h-3 w-3 rounded-full shrink-0" style={{ backgroundColor: color }}></span>
-                    <div>
-                      <strong className="block text-slate-800">{diversion.from_road || "Local Road"}</strong>
-                      <span className="text-[10px]" style={{ color: isSuccess ? "#059669" : "#e11d48" }}>
-                        {isSuccess ? " Route Open" : "Road Blocked"}
-                      </span>
-                    </div>
-                  </div>
-                  {isSelected && (
-                    <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-emerald-100 text-emerald-800">
-                      Selected
-                    </span>
-                  )}
-                </div>
-              );
-            })}
-          </div>
         </section>
       )}
 
@@ -192,23 +129,28 @@ export default function DiversionResultsPanel({
       {similarEventsResult?.matches && (
         <section className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-3">
           <div className="flex items-center justify-between border-b border-slate-100 pb-2">
-            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-900">Past Similar Incidents</h3>
+            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-900">Similar past incidents</h3>
             {onClearSimilarEvents && (
               <button onClick={onClearSimilarEvents} className="text-slate-400 hover:text-slate-700 text-xs">✕</button>
             )}
           </div>
 
+          <p className="text-[11px] text-slate-500">The closest matches from past records, and how long each one really took.</p>
           <div className="space-y-2">
             {similarEventsResult.matches.map((match, idx) => (
               <div key={idx} className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-xs space-y-1">
-                <div className="flex justify-between items-start">
-                  <span className="font-bold text-slate-800">{match.event_type}</span>
-                  <span className="text-emerald-700 font-bold font-mono">{Math.round(match.similarity_score * 100)}% Match</span>
+                <div className="flex justify-between items-start gap-2">
+                  <span className="font-bold text-slate-800 capitalize">
+                    {String(match.event_cause || match.event_type).replaceAll("_", " ")}
+                  </span>
+                  <span className="text-[10px] text-slate-500 shrink-0">{match.date}</span>
                 </div>
                 <p className="text-[11px] text-slate-500 line-clamp-2">{match.description}</p>
-                <div className="pt-1 text-[10px] text-slate-600 flex gap-3 border-t border-slate-200 font-medium">
-                  <span>👮 {match.recommended_personnel} Officers</span>
-                  <span>🚧 {match.recommended_barricades} Barricades</span>
+                <div className="flex justify-between border-t border-slate-200 pt-1 text-[10px] font-medium text-slate-600">
+                  <span>{match.location}</span>
+                  <span className={match.cleared_in_minutes == null ? "text-slate-400" : "text-emerald-700"}>
+                    {clearTime(match.cleared_in_minutes)}
+                  </span>
                 </div>
               </div>
             ))}

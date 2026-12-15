@@ -1,22 +1,25 @@
 """
 app_integrated.py
 ===================
-ReRoutz AI — Unified FastAPI backend with non-blocking reentrant locks,
-runtime live incident persistence, graph routing, and static dataset analytics.
+ReRoutz AI FastAPI backend: incidents (SQLite), road graph routing,
+live traffic, deployment predictions and dataset analytics.
 """
 
+import asyncio
+import math
 import os
 import time
-import math
-import threading
-from datetime import datetime
-from typing import List, Optional
+from contextlib import asynccontextmanager
+from typing import List, Literal, Optional
+
+# joblib (used by scikit-learn) tries to count physical cores with a Windows tool
+# that is often missing and prints a long warning; tell it the count up front.
+# This has to happen before anything imports scikit-learn.
+os.environ.setdefault("LOKY_MAX_CPU_COUNT", str(os.cpu_count() or 1))
 
 import numpy as np
-import osmnx as ox
-import networkx as nx
 import pandas as pd
-from fastapi import FastAPI
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -24,6 +27,23 @@ import uvicorn
 
 import deployment_service
 from audit_logger import audit_logger
+from reroutz import analytics
+from reroutz.config import settings
+from reroutz.deploy.planner import expected_impact, plan_deployment
+from reroutz.deploy.stations import stations_from_dataset
+from reroutz.geo import bbox
+from reroutz.graph.naive_diversion import cluster_diversions, route_avoiding
+from reroutz.graph.patrol import plan_patrol
+from reroutz.graph.store import GraphStore
+from reroutz.ml.clearance_data import features_for
+from reroutz.ml.clearance_model import EDGES, ClearanceModel
+from reroutz.ml.survival import SurvivalCurve
+from reroutz.optimizer.planner import plan_diversion
+from reroutz.realtime.feed import sync_feed
+from reroutz.realtime.hub import EventHub
+from reroutz.storage.db import Database
+from reroutz.traffic.service import TrafficService
+from reroutz.traffic.tomtom import TomTomClient
 
 # ─── Path Configurations ───
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -44,31 +64,13 @@ LIVE_DATA_PATH = get_valid_path("Live_Incidents.csv")
 PROCESSED_DATA_PATH = os.path.join(BASE_DIR, "processed_data.csv")
 
 print(f"📁 Historical Dataset (Training/Similarity): {DATA_PATH}")
-print(f"📁 Live Incidents Dataset (Runtime): {LIVE_DATA_PATH}")
+print(f"📁 Incident database: {settings.database_path}")
 
-_csv_lock = threading.RLock()
-CSV_HEADER = "id,event_type,latitude,longitude,endlatitude,endlongitude,address,end_address,event_cause,requires_road_closure,start_datetime,end_datetime,status,authenticated,modified_datetime,description,veh_type,corridor,priority,zone,junction,resolved_datetime\n"
-
-def safe_load_live_df() -> pd.DataFrame:
-    with _csv_lock:
-        try:
-            if not os.path.exists(LIVE_DATA_PATH) or os.path.getsize(LIVE_DATA_PATH) < len(CSV_HEADER.strip()):
-                with open(LIVE_DATA_PATH, "w", encoding="utf-8") as f:
-                    f.write(CSV_HEADER)
-                return pd.DataFrame(columns=CSV_HEADER.strip().split(","))
-
-            df = pd.read_csv(LIVE_DATA_PATH, low_memory=False)
-            if df.empty or "latitude" not in df.columns:
-                with open(LIVE_DATA_PATH, "w", encoding="utf-8") as f:
-                    f.write(CSV_HEADER)
-                return pd.DataFrame(columns=CSV_HEADER.strip().split(","))
-            return df
-        except Exception:
-            with open(LIVE_DATA_PATH, "w", encoding="utf-8") as f:
-                f.write(CSV_HEADER)
-            return pd.DataFrame(columns=CSV_HEADER.strip().split(","))
-
-safe_load_live_df()
+db = Database(settings.database_path)
+if db.incident_count() == 0:
+    imported = db.import_csv(LIVE_DATA_PATH)
+    if imported:
+        print(f"Imported {imported} incidents from {LIVE_DATA_PATH} into {settings.database_path}")
 
 # ==========================================
 # DATA MODELS
@@ -96,6 +98,40 @@ class PatrolRouteRequest(BaseModel):
     start_point: Optional[PatrolPoint] = None
     active_cluster: List[PatrolPoint]
 
+class PlanDiversionRequest(BaseModel):
+    incident: Point
+    incident_id: Optional[str] = None
+    active_cluster: List[Point] = []
+    k: int = 3
+    use_traffic: bool = True
+    closure: Literal["full", "partial"] = "full"
+
+
+class PlanResponseRequest(BaseModel):
+    incident: Point
+    incident_id: Optional[str] = None
+    active_cluster: List[Point] = []
+    event_cause: str = "others"
+    event_type: str = "unplanned"
+    priority: str = "High"
+    veh_type: Optional[str] = None
+    requires_road_closure: bool = False
+    description: str = ""
+    start_datetime: Optional[str] = None
+    k: int = 3
+    use_traffic: bool = True
+
+
+class ClearanceRequest(BaseModel):
+    event_cause: str = "others"
+    event_type: str = "unplanned"
+    priority: str = "High"
+    veh_type: Optional[str] = None
+    requires_road_closure: bool = False
+    description: str = ""
+    start_datetime: Optional[str] = None
+
+
 class CreateIncidentRequest(BaseModel):
     lat: float
     lon: float
@@ -110,119 +146,91 @@ class CreateIncidentRequest(BaseModel):
     description: Optional[str] = ""
 
 # ==========================================
-# 1. ADVANCED LOCAL GRAPH ENGINE
-# ==========================================
-class LocalDiversionEngine:
-    def __init__(self, lat: float, lon: float, dist: int = 12000):
-        print(f"🤖 Booting Advanced Cluster Graph Engine (Radius: {dist}m)...")
-        print("⏳ Processing OSM graph into RAM...")
-        self.G = ox.graph_from_point((lat, lon), dist=dist, network_type='drive')
-        self.G = ox.add_edge_speeds(self.G)
-        self.G = ox.add_edge_travel_times(self.G)
-        self.original_G = self.G.copy()
-        print(f"✅ Computational Engine Online: {len(self.G.nodes)} nodes, {len(self.G.edges)} edges.")
-
-    def _sever_incident_point(self, lat: float, lon: float) -> int:
-        severed = 0
-        try:
-            node = ox.nearest_nodes(self.G, lon, lat)
-            touching = list(self.G.out_edges(node, keys=True)) + list(self.G.in_edges(node, keys=True))
-            for u, v, k in touching:
-                if self.G.has_edge(u, v, k):
-                    self.G.remove_edge(u, v, k)
-                    severed += 1
-        except Exception:
-            pass
-
-        try:
-            u, v, _ = ox.nearest_edges(self.G, lon, lat)
-            for a, b in [(u, v), (v, u)]:
-                edge_data = self.G.get_edge_data(a, b)
-                if edge_data:
-                    for k in list(edge_data.keys()):
-                        if self.G.has_edge(a, b, k):
-                            self.G.remove_edge(a, b, k)
-                            severed += 1
-        except Exception:
-            pass
-
-        return severed
-
-    def calculate_cluster_diversions(self, target_lat: float, target_lon: float, active_cluster_coords: List[Point]):
-        self.G = self.original_G.copy()
-        for pt in active_cluster_coords:
-            self._sever_incident_point(pt.lat, pt.lon)
-
-        try:
-            u_target, v_target, _ = ox.nearest_edges(self.original_G, target_lon, target_lat)
-            approaching_edges = self.original_G.in_edges(u_target, data=True)
-            diversion_manifest = []
-
-            for source_node, _, data in approaching_edges:
-                if source_node == v_target:
-                    continue
-                raw_name = data.get('name', 'Local Street')
-                incoming_road = raw_name[0] if isinstance(raw_name, list) else raw_name
-                bypass_path = None
-
-                for depth in range(6):
-                    if bypass_path:
-                        break
-                    target_pool = list(nx.ego_graph(self.original_G, v_target, radius=depth).nodes)
-                    for potential_target in target_pool:
-                        try:
-                            bypass_path = nx.shortest_path(self.G, source=source_node, target=potential_target, weight='travel_time')
-                            break
-                        except nx.NetworkXNoPath:
-                            continue
-
-                if bypass_path:
-                    coords = [[self.G.nodes[n]['y'], self.G.nodes[n]['x']] for n in bypass_path]
-                    diversion_manifest.append({"from_road": incoming_road, "coordinates": coords, "status": "success"})
-                else:
-                    diversion_manifest.append({"from_road": incoming_road, "status": "gridlock"})
-
-            return diversion_manifest
-        except Exception as e:
-            return [{"from_road": "System", "status": f"Graph Error: {str(e)}"}]
-
-    def calculate_point_to_point_route(self, start_lat: float, start_lon: float, end_lat: float, end_lon: float, blocking_points: List[Point]):
-        self.G = self.original_G.copy()
-        severed_count = 0
-        for pt in blocking_points:
-            severed_count += self._sever_incident_point(pt.lat, pt.lon)
-
-        try:
-            start_node = ox.nearest_nodes(self.G, start_lon, start_lat)
-            end_node = ox.nearest_nodes(self.G, end_lon, end_lat)
-        except Exception as e:
-            return {"status": "error", "message": f"Could not snap points to road network: {str(e)}"}
-
-        try:
-            path = nx.shortest_path(self.G, source=start_node, target=end_node, weight='travel_time')
-            coords = [[self.G.nodes[n]['y'], self.G.nodes[n]['x']] for n in path]
-            return {"status": "success", "coordinates": coords, "severed_edges": severed_count}
-        except nx.NetworkXNoPath:
-            return {"status": "gridlock", "message": "No path exists between these points avoiding active blockages.", "severed_edges": severed_count}
-        except nx.NodeNotFound as e:
-            return {"status": "error", "message": f"Node not found in graph: {str(e)}"}
-
-# ==========================================
 # 2. FASTAPI SERVER CONFIGURATION
 # ==========================================
-app = FastAPI(title="ReRoutz AI Backend")
+hub = EventHub()
+
+
+async def poll_tomtom_incidents():
+    """Pull TomTom incidents for the whole graph area every few minutes."""
+    s, w, n, e = bbox(settings.graph_center_lat, settings.graph_center_lon, settings.graph_radius_m)
+    while True:
+        live = traffic.live if traffic else None
+        if live is not None and live.available:
+            try:
+                features = await asyncio.to_thread(live.incidents, (w, s, e, n))
+                result = await asyncio.to_thread(sync_feed, db, features)
+                for row in result["new"]:
+                    hub.publish("incident_created", incident=row)
+                if result["new"] or result["closed"]:
+                    hub.publish("feed_synced", new=len(result["new"]), closed=result["closed"], active=result["active"])
+            except Exception as exc:
+                print(f"TomTom incident poll failed: {exc}")
+        await asyncio.sleep(settings.incident_poll_interval_s)
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    tasks = [asyncio.create_task(hub.pump())]
+    if traffic is not None and traffic.live is not None:
+        tasks.append(asyncio.create_task(poll_tomtom_incidents()))
+    yield
+    for t in tasks:
+        t.cancel()
+
+
+app = FastAPI(title="ReRoutz AI Backend", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=list(settings.cors_origins) or ["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-engine = LocalDiversionEngine(12.9716, 77.5946, dist=12000)
+store: Optional[GraphStore] = None
+if settings.skip_graph_load:
+    print("SKIP_GRAPH_LOAD is set, routing endpoints are disabled")
+else:
+    print(f"Loading OSM drive graph ({settings.graph_radius_m} m around the centre)...")
+    store = GraphStore.from_osm(settings.graph_center_lat, settings.graph_center_lon, settings.graph_radius_m)
+    print(f"Graph ready: {store.G.number_of_nodes()} nodes, {store.G.number_of_edges()} edges")
+
+traffic: Optional[TrafficService] = None
+if store is not None:
+    live_client = None
+    if settings.tomtom_api_key:
+        live_client = TomTomClient(
+            settings.tomtom_api_key,
+            daily_budget=settings.tomtom_daily_budget,
+            cache_ttl_s=settings.traffic_cache_ttl_s,
+        )
+    traffic = TrafficService(
+        store,
+        live=live_client,
+        # keep every real TomTom reading; simulated ones are not worth storing
+        on_reading=lambda edge, r: db.record_reading(edge, r) if r.source == "tomtom" else None,
+    )
+    print(f"Traffic mode: {traffic.mode}")
 
 deployment_service.load_models()
+
+stations = stations_from_dataset(DATA_PATH)
+print(f"{len(stations)} traffic police stations placed from the incident dataset")
+
+clearance_model: Optional[ClearanceModel] = None
+CLEARANCE_MODEL_PATH = settings.artifacts_dir / "clearance" / "clearance_model.joblib"
+# an incident started longer ago than this is a replay from the dataset, not a live one
+MAX_ELAPSED_MIN = 12 * 60
+if CLEARANCE_MODEL_PATH.is_file():
+    try:
+        clearance_model = ClearanceModel.load(CLEARANCE_MODEL_PATH)
+        print("Clearance-time model loaded")
+    except Exception as exc:
+        print(f"Could not load clearance model ({exc}); run train_clearance_model.py")
+else:
+    print("No clearance model yet; run train_clearance_model.py")
 app.include_router(deployment_service.router)
 
 # ==========================================
@@ -231,82 +239,72 @@ app.include_router(deployment_service.router)
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "diversion_engine": "loaded", "deployment_models": "loaded"}
+    """Report what is actually loaded instead of a fixed 'ok'."""
+    graph_loaded = store is not None
+    models_loaded = deployment_service.models_loaded()
+    body = {
+        "status": "ok" if (graph_loaded and models_loaded) else "degraded",
+        "graph": {
+            "loaded": graph_loaded,
+            "nodes": store.G.number_of_nodes() if graph_loaded else 0,
+            "edges": store.G.number_of_edges() if graph_loaded else 0,
+        },
+        "deployment_models_loaded": models_loaded,
+        "clearance_model_loaded": clearance_model is not None,
+        "police_stations": len(stations),
+        "websocket_clients": hub.clients,
+        "traffic_mode": traffic.mode if traffic else "unavailable",
+        "tomtom_calls_today": traffic.live.calls_today if traffic and traffic.live else 0,
+        "open_incidents": len(db.list_incidents(status="open")),
+        "stored_live_readings": db.reading_count("tomtom"),
+    }
+    return JSONResponse(content=body, status_code=200 if graph_loaded else 503)
 
 @app.get("/get-dataset")
 def get_dataset():
-    try:
-        df = safe_load_live_df()
-        if df.empty:
-            return {"status": "success", "data": []}
-        df = df.dropna(subset=['latitude', 'longitude']).fillna("")
-        return {"status": "success", "data": df.to_dict(orient="records")}
-    except Exception:
-        return {"status": "success", "data": []}
+    return {"status": "success", "data": db.list_incidents()}
+
 
 @app.post("/create-incident")
 def create_incident(payload: CreateIncidentRequest):
-    try:
-        now_utc = datetime.utcnow()
-        now_str = now_utc.strftime("%Y-%m-%d %H:%M:%S+00")
-        unique_id = f"EVT{int(now_utc.timestamp())}"
+    row = db.add_incident({
+        "latitude": payload.lat,
+        "longitude": payload.lon,
+        "endlatitude": payload.lat,
+        "endlongitude": payload.lon,
+        "event_type": payload.event_type,
+        "event_cause": payload.event_cause,
+        "priority": payload.priority,
+        "veh_type": payload.veh_type,
+        "requires_road_closure": payload.requires_road_closure,
+        "corridor": payload.corridor,
+        "junction": payload.junction,
+        "zone": payload.zone,
+        "address": payload.corridor or "Bengaluru Urban",
+        "description": payload.description or f"{payload.event_cause} at {payload.corridor}",
+    })
+    hub.publish("incident_created", incident=row)
+    return {"status": "success", "incident": row}
 
-        new_row = {
-            "id": unique_id,
-            "event_type": payload.event_type or "unplanned",
-            "latitude": payload.lat,
-            "longitude": payload.lon,
-            "endlatitude": payload.lat,
-            "endlongitude": payload.lon,
-            "address": payload.corridor or "Bengaluru Urban",
-            "end_address": "",
-            "event_cause": payload.event_cause or "traffic_jam",
-            "requires_road_closure": bool(payload.requires_road_closure),
-            "start_datetime": now_str,
-            "end_datetime": "",
-            "status": "open",
-            "authenticated": "yes",
-            "modified_datetime": now_str,
-            "description": payload.description or f"{payload.event_cause} at {payload.corridor}",
-            "veh_type": payload.veh_type or "unknown",
-            "corridor": payload.corridor or "unknown",
-            "priority": payload.priority or "medium",
-            "zone": payload.zone or "unknown",
-            "junction": payload.junction or "unknown",
-            "resolved_datetime": "",
-        }
-
-        with _csv_lock:
-            df = safe_load_live_df()
-            df = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
-            df.to_csv(LIVE_DATA_PATH, index=False)
-
-        print(f"💾 Added incident {unique_id} to {LIVE_DATA_PATH}")
-        return {"status": "success", "incident": new_row}
-    except Exception as e:
-        print(f"❌ Error in /create-incident: {e}")
-        return {"status": "error", "message": str(e)}
 
 @app.post("/resolve-incident/{incident_id}")
 def resolve_incident(incident_id: str):
-    now_str = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S+00")
-    with _csv_lock:
-        df = safe_load_live_df()
-        match_mask = df["id"].astype(str) == str(incident_id)
-        if not match_mask.any():
-            return {"status": "error", "message": f"Incident {incident_id} not found."}
-        df.loc[match_mask, "status"] = "resolved"
-        df.loc[match_mask, "end_datetime"] = now_str
-        df.loc[match_mask, "resolved_datetime"] = now_str
-        df.to_csv(LIVE_DATA_PATH, index=False)
-
-    print(f"💾 Resolved incident {incident_id} in {LIVE_DATA_PATH}")
+    if not db.resolve_incident(incident_id):
+        return {"status": "error", "message": f"Incident {incident_id} not found."}
+    hub.publish("incident_resolved", incident_id=incident_id)
     return {"status": "success", "message": f"Incident {incident_id} resolved."}
+
 
 @app.post("/calculate-cluster-diversion")
 def calculate_cluster_diversion(req: ClusterRequest):
+    if store is None:
+        return JSONResponse(status_code=503, content={"status": "error", "message": "Road graph not loaded."})
     t0 = time.monotonic()
-    manifest = engine.calculate_cluster_diversions(req.target.lat, req.target.lon, req.active_cluster)
+    manifest = cluster_diversions(
+        store,
+        (req.target.lat, req.target.lon),
+        [(p.lat, p.lon) for p in req.active_cluster],
+    )
     elapsed_ms = round((time.monotonic() - t0) * 1000)
     success_count = len([m for m in manifest if m.get("status") == "success"])
     gridlock_count = len([m for m in manifest if m.get("status") == "gridlock"])
@@ -323,8 +321,15 @@ def calculate_cluster_diversion(req: ClusterRequest):
 
 @app.post("/calculate-route-diversion")
 def calculate_route_diversion(req: RouteDiversionRequest):
+    if store is None:
+        return JSONResponse(status_code=503, content={"status": "error", "message": "Road graph not loaded."})
     t0 = time.monotonic()
-    result = engine.calculate_point_to_point_route(req.start.lat, req.start.lon, req.end.lat, req.end.lon, req.blocking_incidents)
+    result = route_avoiding(
+        store,
+        (req.start.lat, req.start.lon),
+        (req.end.lat, req.end.lon),
+        [(p.lat, p.lon) for p in req.blocking_incidents],
+    )
     elapsed_ms = round((time.monotonic() - t0) * 1000)
 
     audit_logger.log("route_query", {
@@ -338,313 +343,192 @@ def calculate_route_diversion(req: RouteDiversionRequest):
     })
     return result
 
+@app.post("/plan-diversion")
+def plan_diversion_endpoint(req: PlanDiversionRequest):
+    """Capacity-aware diversion plan: detours, traffic split and comparison with the naive plan."""
+    if store is None:
+        return JSONResponse(status_code=503, content={"status": "error", "message": "Road graph not loaded."})
+    target = (req.incident.lat, req.incident.lon)
+    others = [(p.lat, p.lon) for p in req.active_cluster if (p.lat, p.lon) != target]
+    plan = plan_diversion(
+        store,
+        target,
+        others,
+        traffic=traffic if req.use_traffic else None,
+        k=max(1, min(req.k, 5)),
+        closure=req.closure,
+    )
+    if plan["status"] == "success" and req.incident_id:
+        plan["plan_id"] = db.save_plan(req.incident_id, "diversion", plan)
+
+    audit_logger.log("diversion_plan", {
+        "incident_id": req.incident_id,
+        "status": plan["status"],
+        "vehicle_hours_saved_vs_naive": (plan.get("comparison") or {}).get("vehicle_hours_saved_vs_naive"),
+        "response_time_ms": plan.get("compute_ms"),
+    })
+    return plan
+
+
+@app.post("/predict-clearance")
+def predict_clearance(req: ClearanceRequest):
+    """How long an incident is likely to last (survival model on historical incidents)."""
+    if clearance_model is None:
+        return JSONResponse(status_code=503, content={
+            "status": "error", "message": "Clearance model not trained. Run: python train_clearance_model.py",
+        })
+    return {"status": "success", **_clearance_estimate(req.model_dump(), _minutes_since(req.start_datetime))}
+
+
+def _clearance_estimate(incident: dict, elapsed_min: float = 0.0) -> Optional[dict]:
+    """Clearance prediction from now on; for an incident already `elapsed_min` old,
+    the survival curve is conditioned on it having lasted that long."""
+    if clearance_model is None:
+        return None
+    surv = clearance_model.survival(features_for(incident))[0]
+    curve = SurvivalCurve.from_model(EDGES, surv).given_elapsed(elapsed_min)
+    return {
+        "elapsed_minutes": round(elapsed_min, 1),
+        # None when that share doesn't clear within the model's one-week range at all
+        "median_minutes": round(curve.quantile(0.5), 1) if curve.reaches(0.5) else None,
+        "p90_minutes": round(curve.quantile(0.9), 1) if curve.reaches(0.9) else None,
+        "expected_minutes": round(curve.mean(), 1),
+        "probability_cleared_within_1h": round(1.0 - curve.at(60), 3),
+        "survival_curve": curve.points(),
+    }
+
+
+def _minutes_since(start: Optional[str]) -> float:
+    """How long ago the incident started. Old records (replays from the dataset)
+    and unparseable times count as new incidents."""
+    if not start:
+        return 0.0
+    ts = pd.to_datetime(start, utc=True, errors="coerce")
+    if pd.isna(ts):
+        return 0.0
+    minutes = (pd.Timestamp.now(tz="UTC") - ts).total_seconds() / 60
+    return minutes if 0 < minutes <= MAX_ELAPSED_MIN else 0.0
+
+
+@app.post("/plan-response")
+def plan_response(req: PlanResponseRequest):
+    """Everything for one incident: diversion plan, expected duration and deployment order."""
+    if store is None:
+        return JSONResponse(status_code=503, content={"status": "error", "message": "Road graph not loaded."})
+    target = (req.incident.lat, req.incident.lon)
+    others = [(p.lat, p.lon) for p in req.active_cluster if (p.lat, p.lon) != target]
+    diversion = plan_diversion(store, target, others, traffic=traffic if req.use_traffic else None,
+                               k=max(1, min(req.k, 5)),
+                               closure="full" if req.requires_road_closure else "partial")
+    clearance = _clearance_estimate(req.model_dump(), _minutes_since(req.start_datetime))
+    deployment = impact = None
+    if diversion["status"] == "success":
+        deployment = plan_deployment(store, diversion, stations, priority=req.priority,
+                                     clearance=clearance)
+        impact = expected_impact(diversion, deployment, clearance)
+        if req.incident_id:
+            db.save_plan(req.incident_id, "diversion", diversion)
+            db.save_plan(req.incident_id, "deployment", deployment)
+            hub.publish("plan_ready", incident_id=req.incident_id,
+                        officers=deployment["total_officers"] if deployment else None)
+
+    audit_logger.log("incident_response_plan", {
+        "incident_id": req.incident_id,
+        "diversion_status": diversion["status"],
+        "officers": deployment["total_officers"] if deployment else None,
+        "vehicle_hours_saved_vs_naive": (diversion.get("comparison") or {}).get("vehicle_hours_saved_vs_naive"),
+    })
+    return {"status": diversion["status"], "diversion": diversion, "clearance": clearance,
+            "deployment": deployment, "impact": impact}
+
+
 @app.post("/optimize-patrol-route")
 def optimize_patrol_route(req: PatrolRouteRequest):
-    if not engine.original_G:
-        return {"status": "error", "message": "Graph not loaded."}
-        
+    if store is None:
+        return JSONResponse(status_code=503, content={"status": "error", "message": "Road graph not loaded."})
+
     t0 = time.monotonic()
     points = list(req.active_cluster)
     if req.start_point:
-        existing = [p for p in points if p.incident_id == req.start_point.incident_id and p.lat == req.start_point.lat and p.lon == req.start_point.lon]
-        if not existing:
-            points.insert(0, req.start_point)
-        else:
-            points.remove(existing[0])
-            points.insert(0, existing[0])
-            
-    n = len(points)
-    if n <= 1:
-        return {"status": "success", "route": [{"lat": p.lat, "lon": p.lon, "incident_id": p.incident_id} for p in points], "total_time_min": 0.0, "total_distance_km": 0.0}
+        # the start point goes first, without visiting it twice
+        points = [p for p in points if p.incident_id != req.start_point.incident_id]
+        points.insert(0, req.start_point)
 
-    if n > 25:
-        return {"status": "error", "message": f"Cluster size {n} is too large for patrol routing."}
+    result = plan_patrol(store, [(p.lat, p.lon) for p in points])
+    if result["status"] != "success":
+        return result
 
-    nodes = []
-    for p in points:
-        try:
-            node = ox.nearest_nodes(engine.original_G, p.lon, p.lat)
-            nodes.append(node)
-        except Exception:
-            return {"status": "error", "message": f"Could not snap point {p.incident_id} to road network."}
-
-    matrix = {}
-    for i in range(n):
-        try:
-            lengths, paths = nx.single_source_dijkstra(engine.original_G, source=nodes[i], weight='travel_time')
-            for j in range(n):
-                if i == j:
-                    matrix[(i, j)] = (0.0, 0.0, [])
-                else:
-                    target = nodes[j]
-                    if target in lengths:
-                        path = paths[target]
-                        tt = lengths[target]
-                        dist = sum(min(e.get('length', 0) for e in engine.original_G[path[k]][path[k+1]].values()) for k in range(len(path)-1))
-                        matrix[(i, j)] = (tt, dist, path)
-                    else:
-                        matrix[(i, j)] = (float('inf'), float('inf'), [])
-        except Exception:
-            for j in range(n):
-                matrix[(i, j)] = (0.0, 0.0, []) if i == j else (float('inf'), float('inf'), [])
-
-    visited = [0]
-    unvisited = set(range(1, n))
-    while unvisited:
-        curr = visited[-1]
-        next_node = min(unvisited, key=lambda x: matrix[(curr, x)][0])
-        visited.append(next_node)
-        unvisited.remove(next_node)
-
-    total_time = 0.0
-    total_dist = 0.0
-    full_path_coords = []
-    for k in range(n - 1):
-        i, j = visited[k], visited[k+1]
-        tt, dist, path = matrix[(i, j)]
-        if tt == float('inf'):
-            return {"status": "error", "message": "Graph is disconnected."}
-        total_time += tt
-        total_dist += dist
-        coords = [[engine.original_G.nodes[node]['y'], engine.original_G.nodes[node]['x']] for node in path]
-        if k > 0 and len(coords) > 0:
-            coords = coords[1:]
-        full_path_coords.extend(coords)
-        
-    ordered_ids = [points[i].incident_id for i in visited]
-    elapsed_ms = round((time.monotonic() - t0) * 1000)
-    
     return {
         "status": "success",
-        "ordered_incident_ids": ordered_ids,
-        "route_coordinates": full_path_coords,
-        "total_distance_m": round(total_dist, 1),
-        "total_travel_time_s": round(total_time, 1),
-        "response_time_ms": elapsed_ms
+        "ordered_incident_ids": [points[i].incident_id for i in result["order"]],
+        "route_coordinates": result["route_coordinates"],
+        "total_distance_m": result["total_distance_m"],
+        "total_travel_time_s": result["total_travel_time_s"],
+        "greedy_travel_time_s": result["greedy_travel_time_s"],
+        "response_time_ms": round((time.monotonic() - t0) * 1000),
     }
+
+@app.get("/traffic/segment")
+def traffic_segment(lat: float, lon: float):
+    """Live (or simulated) speed on the road nearest to a point."""
+    if traffic is None:
+        return JSONResponse(status_code=503, content={"status": "error", "message": "Road graph not loaded."})
+    edge = store.nearest_edge(lat, lon)
+    reading = traffic.edge_reading(edge)
+    return {
+        "status": "success",
+        "road": store.road_name(edge[0], edge[1]),
+        "edge": list(edge),
+        "mode": traffic.mode,
+        **reading.to_dict(),
+    }
+
+
+@app.get("/traffic/around")
+def traffic_around(lat: float, lon: float, radius_m: float = 800, major_only: bool = True):
+    """Congestion on roads around a point, for colouring the map."""
+    if traffic is None:
+        return JSONResponse(status_code=503, content={"status": "error", "message": "Road graph not loaded."})
+    radius_m = max(100.0, min(radius_m, 3000.0))
+    return {"status": "success", "mode": traffic.mode, "roads": traffic.readings_around(lat, lon, radius_m, major_only)}
+
+
+@app.websocket("/ws")
+async def events(ws: WebSocket):
+    """Pushes incident_created / incident_resolved / plan_ready / feed_synced events."""
+    await hub.connect(ws)
+    try:
+        while True:
+            await ws.receive_text()      # we don't expect messages; this just waits for disconnect
+    except WebSocketDisconnect:
+        hub.disconnect(ws)
+
 
 # ==========================================
 # 4. DIRECT DATASET ANALYTICS ENDPOINT
 # ==========================================
-def _clean_num(val, default=0.0):
-    if val is None or pd.isna(val):
-        return default
-    if isinstance(val, (float, np.floating)):
-        if math.isnan(val) or math.isinf(val):
-            return default
-        return float(val)
-    if isinstance(val, (int, np.integer)):
-        return int(val)
-    return val
+_history: Optional[pd.DataFrame] = None
+
+
+def _history_df() -> pd.DataFrame:
+    """The raw incident records, read once: the historical dataset and the seed live incidents."""
+    global _history
+    if _history is None:
+        frames = [pd.read_csv(p, low_memory=False) for p in (DATA_PATH, LIVE_DATA_PATH) if p and os.path.isfile(p)]
+        _history = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    return _history
+
 
 @app.get("/analytics-summary")
-def get_analytics_summary():
+def get_analytics_summary(start_date: Optional[str] = None, end_date: Optional[str] = None):
+    """Incident analytics from the records themselves, nothing filled in."""
     try:
-        # Load from historical paths directly
-        df = pd.DataFrame()
-        for candidate_path in [PROCESSED_DATA_PATH, DATA_PATH]:
-            if os.path.isfile(candidate_path):
-                try:
-                    loaded_df = pd.read_csv(candidate_path, low_memory=False)
-                    if not loaded_df.empty:
-                        df = loaded_df
-                        break
-                except Exception:
-                    continue
-
-        if df.empty:
-            return JSONResponse(content={
-                "window_start": None,
-                "window_end": None,
-                "incident_count_in_window": 0,
-                "incident_volume_timeseries": [],
-                "incident_type_breakdown": [],
-                "severity_tier_distribution": [],
-                "top_hotspot_corridors": [],
-                "avg_personnel_barricades_trend": [],
-                "temporal_pattern_heatmap": [],
-            })
-
-        # 1. Parse timestamps
-        date_col = None
-        for col in ["start_datetime", "created_date", "datetime", "date", "timestamp"]:
-            if col in df.columns:
-                date_col = col
-                break
-
-        if date_col:
-            df["parsed_start"] = pd.to_datetime(df[date_col], errors="coerce")
-        else:
-            df["parsed_start"] = pd.Timestamp.now()
-
-        df["parsed_start"] = df["parsed_start"].fillna(pd.Timestamp("2026-01-01"))
-
-        # 2. Volume Timeseries
-        df["date_str"] = df["parsed_start"].dt.strftime("%Y-%m-%d").fillna("Overall")
-        volume_df = (
-            df.groupby("date_str")
-            .size()
-            .reset_index(name="count")
-            .sort_values("date_str")
-            .tail(30)
-        )
-        volume_timeseries = [
-            {"date": str(r["date_str"]), "count": int(r["count"])}
-            for _, r in volume_df.iterrows()
-        ]
-
-        # 3. Cause breakdown
-        cause_col = None
-        for col in ["event_cause", "cause", "event_type", "type"]:
-            if col in df.columns:
-                cause_col = col
-                break
-
-        if cause_col:
-            cause_counts = (
-                df[cause_col]
-                .fillna("General Incident")
-                .astype(str)
-                .replace({"nan": "General Incident", "": "General Incident", "None": "General Incident"})
-                .value_counts()
-                .head(8)
-                .reset_index()
-            )
-            cause_counts.columns = ["event_cause", "count"]
-            incident_type_breakdown = [
-                {"event_cause": str(r["event_cause"]).replace("_", " ").title(), "count": int(r["count"])}
-                for _, r in cause_counts.iterrows()
-            ]
-        else:
-            incident_type_breakdown = [{"event_cause": "Traffic Congestion", "count": int(len(df))}]
-
-        # 4. Severity Distribution
-        tier_col = None
-        for col in ["deployment_tier", "priority", "severity", "tier"]:
-            if col in df.columns:
-                tier_col = col
-                break
-
-        if tier_col:
-            tier_counts = (
-                df[tier_col]
-                .fillna("Medium")
-                .astype(str)
-                .replace({"nan": "Medium", "": "Medium", "None": "Medium"})
-                .str.capitalize()
-                .value_counts()
-                .reset_index()
-            )
-            tier_counts.columns = ["deployment_tier", "count"]
-            severity_tier_distribution = [
-                {"deployment_tier": str(r["deployment_tier"]), "count": int(r["count"])}
-                for _, r in tier_counts.iterrows()
-            ]
-        else:
-            severity_tier_distribution = [
-                {"deployment_tier": "Low", "count": int(len(df) * 0.3)},
-                {"deployment_tier": "Medium", "count": int(len(df) * 0.5)},
-                {"deployment_tier": "High", "count": int(len(df) * 0.2)},
-            ]
-
-        # 5. Hotspot Corridors
-        corridor_col = None
-        for col in ["corridor", "address", "road_name", "location", "junction"]:
-            if col in df.columns:
-                corridor_col = col
-                break
-
-        top_hotspot_corridors = []
-        if corridor_col:
-            valid_corridors = df[
-                ~df[corridor_col].astype(str).str.lower().isin(["unknown", "", "none", "nan", "null"])
-            ]
-            if not valid_corridors.empty:
-                top_c = (
-                    valid_corridors[corridor_col]
-                    .value_counts()
-                    .head(7)
-                    .reset_index()
-                )
-                top_c.columns = ["corridor", "count"]
-                top_hotspot_corridors = [
-                    {"corridor": str(r["corridor"]).title(), "count": int(r["count"])}
-                    for _, r in top_c.iterrows()
-                ]
-
-        if not top_hotspot_corridors:
-            top_hotspot_corridors = [{"corridor": "Bengaluru Central Arterial", "count": int(len(df))}]
-
-        # 6. Sizing Trend
-        avg_pb_trend = []
-        has_p = "recommended_personnel" in df.columns
-        has_b = "recommended_barricades" in df.columns
-
-        if has_p and has_b:
-            df["recommended_personnel"] = pd.to_numeric(df["recommended_personnel"], errors="coerce").fillna(6.0)
-            df["recommended_barricades"] = pd.to_numeric(df["recommended_barricades"], errors="coerce").fillna(4.0)
-
-            pb_grouped = (
-                df.groupby("date_str")[["recommended_personnel", "recommended_barricades"]]
-                .mean()
-                .reset_index()
-                .tail(20)
-            )
-            for _, r in pb_grouped.iterrows():
-                avg_pb_trend.append({
-                    "date": str(r["date_str"]),
-                    "recommended_personnel": round(float(_clean_num(r["recommended_personnel"], 6.0)), 1),
-                    "recommended_barricades": round(float(_clean_num(r["recommended_barricades"], 4.0)), 1),
-                })
-        else:
-            for item in volume_timeseries[-12:]:
-                avg_pb_trend.append({
-                    "date": item["date"],
-                    "recommended_personnel": 8.0,
-                    "recommended_barricades": 6.0,
-                })
-
-        # 7. Heatmap
-        df["day_of_week"] = df["parsed_start"].dt.day_name().fillna("Monday")
-        df["hour"] = df["parsed_start"].dt.hour.fillna(12).astype(int)
-
-        heatmap_df = (
-            df.groupby(["day_of_week", "hour"])
-            .size()
-            .reset_index(name="count")
-        )
-        temporal_pattern_heatmap = [
-            {"day_of_week": str(r["day_of_week"]), "hour": int(r["hour"]), "count": int(r["count"])}
-            for _, r in heatmap_df.iterrows()
-        ]
-
-        payload = {
-            "window_start": None,
-            "window_end": None,
-            "incident_count_in_window": int(len(df)),
-            "incident_volume_timeseries": volume_timeseries,
-            "incident_type_breakdown": incident_type_breakdown,
-            "severity_tier_distribution": severity_tier_distribution,
-            "top_hotspot_corridors": top_hotspot_corridors,
-            "avg_personnel_barricades_trend": avg_pb_trend,
-            "temporal_pattern_heatmap": temporal_pattern_heatmap,
-        }
-
-        return JSONResponse(content=payload)
-
+        df = _history_df()
+        return analytics.summary(df, start_date, end_date) if not df.empty else analytics.empty()
     except Exception as e:
         print(f"⚠️ Analytics calculation error: {e}")
-        return JSONResponse(content={
-            "window_start": None,
-            "window_end": None,
-            "incident_count_in_window": 0,
-            "incident_volume_timeseries": [],
-            "incident_type_breakdown": [],
-            "severity_tier_distribution": [],
-            "top_hotspot_corridors": [],
-            "avg_personnel_barricades_trend": [],
-            "temporal_pattern_heatmap": [],
-        })
+        return analytics.empty()
+
 
 @app.get("/audit-logs")
 def get_audit_logs(event_type: str = None, limit: int = 50, offset: int = 0):
@@ -684,4 +568,4 @@ def get_audit_stats():
         return {"status": "error", "message": str(exc), "counts": {}, "avg_response_ms": {}}
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="127.0.0.1", port=8000)
+    uvicorn.run(app, host=settings.host, port=settings.port)

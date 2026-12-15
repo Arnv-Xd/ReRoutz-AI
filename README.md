@@ -1,272 +1,340 @@
-# 🚦 ReRoutz AI
+# ReRoutz AI
 
-### AI-Powered Dynamic Traffic Diversion & Operational Resource Dispatch Engine
+**Capacity-aware traffic diversion and police deployment planning for Bengaluru.**
 
-An end-to-end intelligent urban traffic command platform that combines **graph-based diversion routing**, **multi-target ML resource prediction**, and **temporal incident telemetry** to mitigate congestion across complex metropolitan road networks.
+When a road is blocked, the usual answer is "send everyone down the shortest
+detour", which often jams the detour too. ReRoutz splits the diverted traffic
+across several detours according to road capacity and live congestion, works
+out how many officers and barricades that plan needs and where, sends them
+from the nearest traffic police stations, and estimates how long the
+disruption will last. A SUMO simulation of real Bengaluru roads measures how
+much delay this saves compared with simpler strategies.
 
----
-
-## 📋 Table of Contents
-
-- [Overview](#-overview)
-- [Core Capabilities](#-core-capabilities)
-- [System Architecture](#-system-architecture)
-- [Dashboard Modules](#-dashboard-modules)
-- [API Reference](#-api-reference)
-- [Tech Stack](#-tech-stack)
-- [Project Structure](#-project-structure)
-- [How It Works](#-how-it-works)
-- [Getting Started](#-getting-started)
-- [License](#-license)
+It is a planning tool for a traffic control room: it suggests, a person decides.
 
 ---
 
-## 🎯 Overview
+## Contents
 
-**ReRoutz AI** is built for urban traffic command centers, municipal authorities, and emergency response teams. It processes city-scale incident feeds (tested on Bengaluru's complex urban road topology), preprocesses raw events through a multi-stage ML pipeline, and serves an interactive real-time operations console where traffic controllers can:
-
-1. **Visualize active incidents** across temporal and spatial dimensions.
-2. **Compute dynamic diversion corridors** by severing damaged/choked road segments on a live OpenStreetMap (OSM) graph.
-3. **Dispatch optimal resources** (personnel count, barricades, and response tier) using multi-output machine learning models.
-4. **Evaluate historical congestion trends** through synchronized analytical telemetry.
-
-The system utilizes an asynchronous **FastAPI** backend that maintains the complete geospatial graph in memory alongside serialized ML artifacts for sub-second, real-time routing decisions.
-
----
-
-## 🔥 Core Capabilities
-
-| Capability | Description |
-| :--- | :--- |
-| **In-Memory Graph Diversion** | Loads and maintains an urban drive-type network (~134k nodes, ~340k edges) via OSMnx. Dynamically severs blocked edges and calculates non-overlapping macro-flank bypass routes using Dijkstra/A*. |
-| **ML Resource Deployment** | Trained ensemble models (RandomForest) predict required **Personnel Count**, **Barricade Allocation**, and **Operational Response Tier** (Tier 1–Tier 3) across 70+ engineered features. |
-| **Point-to-Point Corridor Routing** | Computes incident-aware shortest paths between custom origin-destination pairs by actively routing traffic outside a bounding box of live incidents. |
-| **Cluster-Wide Resource Aggregation** | Aggregates resource demands across all active incidents within an operator-controlled spatial radius (km) to generate unified emergency response manifests. |
-| **NLP Event Classification** | TF-IDF vectorization and semantic mapping over raw incident descriptions and location context for real-time priority scoring. |
-| **Multi-Incident Patrol Routing** | Solves the Travelling Salesman Problem (TSP) using a greedy Nearest-Neighbor heuristic refined with 2-Opt local search on the true road network. |
-| **Planned Event Risk Indexing** | Calculates a 0–100 pre-event risk score and recommended deployment lead times for scheduled gatherings, VIP movements, and construction. |
-| **Telemetry & Incident Analytics** | Real-time analytics engine providing time-series volume distributions, hotspot corridor rankings, cause breakdowns, and day×hour congestion heatmaps. |
+- [What it does](#what-it-does)
+- [How it works](#how-it-works)
+- [Results so far](#results-so-far)
+- [Getting started](#getting-started)
+- [Running the simulation](#running-the-simulation)
+- [API reference](#api-reference)
+- [Project structure](#project-structure)
+- [Limitations](#limitations)
 
 ---
 
-## 🏗 System Architecture
+## What it does
+
+| | |
+|---|---|
+| **Response plan** | One click on an incident gives detours with the share of traffic each should take, the expected clearance time, and a deployment order (posts, officers, barricades, which station sends whom, arrival times). |
+| **Capacity-aware diversion** | Diverted traffic is split across 2–5 genuinely different detours with the Frank–Wolfe algorithm, minimising the total delay added for everyone, including traffic already on those roads. |
+| **Comparison built in** | Every plan is compared with "everyone takes the shortest detour" and with "drivers choose for themselves", in added vehicle-hours. |
+| **Live traffic** | TomTom Traffic Flow speeds per road (free tier), cached, budgeted and with a circuit breaker. Without a key it runs on a clearly labelled simulated traffic model. |
+| **Clearance-time prediction** | A survival model trained on 8,000+ real Bengaluru incidents predicts the median and 90th-percentile time to clear. |
+| **Deployment from the plan** | Officers are placed where the plan needs them (incident site, diversion starts, upstream splits, real turns), in numbers that scale with the traffic each post handles, and assigned from 54 traffic police stations with the Hungarian algorithm. Every officer comes with a reason. |
+| **Live updates** | Incidents from the TomTom incident feed are imported automatically and pushed to every open browser over WebSockets. |
+| **Patrol routing** | Visiting order for several incidents: nearest-neighbour start, improved with 2-opt on real road travel times. |
+| **Simulation** | Scripts that build a SUMO model of a Bengaluru corridor, calibrate demand, inject incidents and compare four strategies with paired statistics. |
+
+## How it works
 
 ```
-                   ┌────────────────────────────────────────┐
-                   │           React + Vite SPA              │
-                   │    (Leaflet Map + Recharts Telemetry)   │
-                   └───────────────────┬────────────────────┘
-                                       │  HTTP / REST
-                                       ▼
-                   ┌────────────────────────────────────────┐
-                   │          FastAPI Async Server           │
-                   │       (Uvicorn / Dynamic Port)          │
-                   └─────┬────────────────────────────┬──────┘
-                         │                             │
-         ┌───────────────┴──────────────┐   ┌──────────┴───────────────┐
-         │    Graph Diversion Engine    │   │  ML Deployment Service   │
-         ├──────────────────────────────┤   ├───────────────────────────┤
-         │ • OSMnx In-Memory Graph      │   │ • 70+ Feature Pipeline    │
-         │ • Edge Severance Engine      │   │ • TF-IDF NLP Vectorizer   │
-         │ • Macro-Flank Depth Explorer │   │ • Personnel / Barricade   │
-         │ • 2-Opt TSP Patrol Optimizer │   │   RandomForest Models     │
-         └──────────────────────────────┘   └───────────────────────────┘
+ TomTom flow / incidents ─┐
+ Operator & feed incidents ├─► Traffic service ─► Capacity model (BPR) ─┐
+ OSM road graph ──────────┘                                            │
+                                                                       ▼
+ Incident history ─► Clearance model ──────────────► Diversion optimiser (Frank–Wolfe)
+                                                                       │
+                                     Police stations ─► Deployment planner (Hungarian)
+                                                                       │
+                                     React control room ◄── FastAPI + WebSockets
+                                                                       │
+                                     SUMO digital twin ◄── same optimiser, measured traffic
 ```
 
----
+**1. Road graph.** The OpenStreetMap drive network (~12 km around the centre)
+is loaded once and frozen. Requests never modify it: closures are passed as
+sets of blocked edges and routing uses a weight function that skips them, so
+concurrent requests can't interfere. Nearest-road lookups use a KD-tree.
 
-## 📊 Dashboard Modules
-
-| # | Module | Description |
-| :-: | :--- | :--- |
-| **1** | **Live Operations Map** | Interactive Leaflet map displaying active incident clusters, diversion corridors, barricade drop zones, and dynamic patrol paths. |
-| **2** | **Timeline Scrubber** | Temporal filter slider to replay historical traffic states and simulate live incident progression. |
-| **3** | **Radius Control** | Adjustable spatial filter (0.5 km – 10 km) that scopes the diversion and deployment engine around focus coordinates. |
-| **4** | **Point-to-Point Route Planner** | Origin-destination navigation tool that calculates optimal transit paths around real-time road closures. |
-| **5** | **ML Deployment Predictor** | Outputs recommended on-ground personnel, physical barricades, urgency tier, and natural-language operational justification. |
-| **6** | **Cluster Deployment Aggregator** | Area-wide resource rollup aggregating required logistics across multiple simultaneous grid incidents. |
-| **7** | **Patrol Route Optimizer** | Solves multi-point route sequencing to minimize patrol vehicle transit times across active hotspots. |
-| **8** | **Planned Event Assessment** | Computes risk index, recommended lead time, and resource buffer requirements for upcoming events. |
-| **9** | **Manual Incident Injector** | Form-based input to inject live bottlenecks, roadwork, or unmapped blockages directly into the routing graph. |
-| **10** | **Analytics & Telemetry Dashboard** | Visual charts showing incident distribution by severity, hotspot corridor metrics, and temporal congestion heatmaps. |
-
----
-
-## 🔌 API Reference
-
-### 1. Diversion & Routing Engines
-
-| Method | Endpoint | Description |
-| :--- | :--- | :--- |
-| `GET` | `/get-dataset` | Fetches parsed incident entries with spatial coordinates. |
-| `POST` | `/calculate-cluster-diversion` | Severs cluster edges on the OSM network and returns flank diversion routes for approaching traffic. |
-| `POST` | `/calculate-route-diversion` | Computes a clean origin-to-destination path avoiding all active bottlenecks within the corridor. |
-| `POST` | `/optimize-patrol-route` | Solves TSP across selected incident coordinates using Nearest-Neighbor + 2-Opt. |
-
-### 2. ML Inference & Resource Dispatch
-
-| Method | Endpoint | Description |
-| :--- | :--- | :--- |
-| `POST` | `/predict-deployment` | Predicts personnel, barricades, severity tier, and reasoning for a single incident. |
-| `POST` | `/predict-deployment-cluster` | Computes area-level aggregated resource requirements for multi-point clusters. |
-| `POST` | `/similar-incidents` | Performs TF-IDF cosine similarity search to retrieve top historical incident matches and their resolution data. |
-| `POST` | `/plan-event` | Evaluates planned event risk (0–100 score), required lead times, and resource allocations. |
-
-### 3. Analytics & Health Checks
-
-| Method | Endpoint | Description |
-| :--- | :--- | :--- |
-| `GET` | `/analytics-summary` | Returns aggregated metrics, hourly distributions, corridor rankings, and incident breakdowns. |
-| `GET` | `/health` | System liveness probe verifying graph memory state and loaded model artifacts. |
-
----
-
-## 🛠 Tech Stack
-
-### Frontend
-- **Framework:** React 18 (Vite SPA)
-- **Mapping & GIS:** Leaflet, React-Leaflet
-- **Data Visualization:** Recharts
-- **Styling:** TailwindCSS
-- **Dynamic Config:** `VITE_API_URL` environment binding
-
-### Backend
-- **Framework:** FastAPI, Uvicorn, Pydantic
-- **Graph Processing & Spatial Analytics:** OSMnx, NetworkX, GeoPandas, Haversine
-- **Machine Learning & NLP:** Scikit-Learn (RandomForest, TF-IDF, LabelEncoders), Joblib, Pandas, NumPy
-
-### Infrastructure
-- Dockerized backend with dynamic port handling, ready for Railway / cloud platforms
-- Vercel SPA hosting for the frontend
-
----
-
-## 📁 Project Structure
+**2. Capacity and congestion.** Each road gets a capacity from its OSM class
+and lane count. Travel time follows the BPR curve
 
 ```
-ReRoutz-AI/
-├── backend/
-│   ├── Dockerfile                     # Containerization setup (Uvicorn on dynamic port)
-│   ├── requirements.txt               # Backend Python dependencies
-│   │
-│   ├── app_integrated.py              # Main FastAPI server & routing endpoints
-│   ├── routing_engine.py              # OSMnx graph management & diversion routing
-│   ├── deployment_service.py          # ML resource dispatch & inference service
-│   ├── analytics_service.py           # Historical aggregation & telemetry router
-│   ├── inference_features.py          # 70+ feature transformation builder
-│   │
-│   ├── preprocess.py                  # Stage 1: Feature engineering & cleaning
-│   ├── prepare_deployment_dataset.py  # Stage 2: Leakage-safe target extraction
-│   ├── train_deployment_models.py     # Stage 3: Multi-model training pipeline
-│   │
-│   ├── Data/
-│   │   ├── Dataset.csv                # Primary incident dataset
-│   │   └── Live_Incidents.csv         # Streamed active incident feed
-│   └── model_artifacts/               # Serialized models (.joblib) & feature maps (.json)
-│
-└── frontend/
-    ├── package.json                   # React + Leaflet + Recharts dependencies
-    ├── vite.config.js                 # Vite build & proxy settings
-    ├── vercel.json                    # SPA URL rewrite configuration
-    │
-    └── src/
-        ├── App.jsx                    # Root state & workflow coordinator
-        ├── api/
-        │   └── client.js              # Centralized dynamic API client
-        └── components/
-            ├── MapView.jsx            # Dynamic Leaflet operations map
-            ├── TimelineScrubber.jsx   # Temporal incident slider
-            ├── RadiusSlider.jsx       # Cluster radius controller
-            ├── RoutePlannerPanel.jsx  # Point-to-Point A/B routing UI
-            ├── DeploymentPanel.jsx    # Personnel & barricade dispatch display
-            ├── AnalyticsPanel.jsx     # Recharts telemetry & heatmap dashboard
-            ├── IncidentForm.jsx       # Live incident injection interface
-            └── PlanEventForm.jsx      # Pre-event risk assessment panel
+t(x) = t0 · (1 + α · (x / c)^4)
 ```
 
----
+with α = 1.0 (a road at capacity takes twice its free-flow time; the classic
+highway value 0.15 makes every slow Bengaluru road look over capacity). Run
+backwards, the curve turns a live speed reading into an estimate of how much
+traffic is already on the road, capped at capacity: slower than that means a
+queue, not more cars.
 
-## ⚙️ How It Works
+**3. Candidate detours.** Yen's k-shortest paths around the closed road,
+keeping only routes that overlap less than 70% with each other and are at
+most 3× slower than the best.
 
-### 1. In-Memory Graph & Edge Severance
+**4. How much has to move.** A full closure diverts everything. With one lane
+blocked, the open lanes still carry their share of capacity (or about 40% on a
+single-lane carriageway, as vehicles squeeze past), and only the excess is
+diverted. A breakdown at 3 AM usually needs no diversion at all.
 
-```
-[Approaching Traffic] ────► [Approaching Node] ────X [Severed Incident Edge] X────► [Blocked Node]
-                                    │
-                                    └────► [Dijkstra Macro-Flank Recovery] ────► [Clear Corridor]
-```
+**5. How much fits locally.** Side streets can only take their spare room.
+A max-flow over the detours' roads (each allowed up to 1.2× capacity during
+an incident) gives how much diverted traffic the local network can absorb.
 
-- At startup, the server initializes an OSMnx `MultiDiGraph` centered around the urban zone with calculated travel times on each edge.
-- When an incident occurs, the engine locates the nearest graph node and edge keys, dynamically severing incoming and parallel edges.
-- For each approaching road vector, Dijkstra shortest-path calculations identify non-blocked bypass routes. If the immediate adjacent node is within the dead zone, an iterative depth search (up to 5 intersections via ego graphs) determines viable exit corridors.
-- For A→B routing, all active incidents within a padded bounding box are severed, then a single shortest path is computed between the user's clicked origin and destination.
-- For multi-incident patrol routing, the engine computes a full distance matrix between all cluster incidents using single-source Dijkstra, solves TSP with greedy nearest-neighbor, then refines with 2-opt local search.
+**6. Upstream diversion.** What the side streets can't take is sent away
+earlier. The planner follows the road the traffic arrives on backwards
+(keeping to the biggest, straightest road, and stopping if it curves back
+towards the block), takes junctions 300 m–2 km before the block as split
+points and junctions past the block as rejoin points, and searches main roads
+(tertiary and above) between them, with the local detours' traffic already
+counted as load. Going straight on is not allowed at the split, so the
+diverted traffic really leaves there. Routes are found with the penalty
+method (fastest route, make its roads costlier, search again), which needs a
+handful of Dijkstra searches instead of the thousands Yen's algorithm needs
+on a 3 km graph; a whole plan takes 0.5–1.5 s on the city graph. Upstream
+diversions under 100 veh/h are dropped (a post 1 km back isn't worth an
+officer for that). Whatever still doesn't fit is reported as a queue, with a
+note to warn drivers further out.
 
-### 2. ML Resource Prediction
+**7. Splitting the traffic.** Frank–Wolfe on the candidate paths. The system
+optimum (what ReRoutz recommends) prices every road at its *marginal* cost,
+the extra delay one more car causes to everyone on it. The user equilibrium
+(every driver for themselves) is solved too, for comparison. Tests check the
+textbook conditions: equal travel times on used routes at user equilibrium,
+equal marginal costs at the system optimum.
 
-- Incoming incidents are transformed through `DeploymentFeatureBuilder` to generate 70+ spatial, temporal, and lexical features using saved metadata (label encoders, TF-IDF vectorizer, spatial reference points, entity lookup tables). No model is fit at inference time — everything is a lookup or transform.
-- Pre-trained **RandomForest models** score the feature vector to output:
-  1. **Deployment Tier:** Urgency ranking (Tier 1 – Tier 3).
-  2. **Personnel:** Required traffic officers and field personnel.
-  3. **Barricades:** Physical barricade units needed for isolation.
-- A rule-based explanation builder synthesizes these predictions into an operational natural-language briefing for field commanders — e.g. *"A road closure increases both traffic-control staffing and barricade requirements"*, *"The incident is on a major corridor, increasing control points and diversion complexity."*
+**8. Clearance time.** A discrete-time survival model (gradient-boosted
+hazard per time interval). Incidents that were still open count as "lasted at
+least this long" instead of getting an invented end time. Two things were
+learned from the data and are written into the code:
 
----
+- 3,957 records (48%) were **closed by a system timeout**, not by an officer:
+  no close time, no `closed_by_id`, and 95% of them close 2–3 hours after the
+  start whatever the cause. They are excluded; with them, breakdowns looked
+  like 2.5 hours instead of ~40 minutes.
+- **Location features made predictions worse** on a time-based split
+  (patterns from older months didn't carry over), so the model uses cause,
+  type, priority, vehicle, closure, time of day and description keywords.
 
-## 🚀 Getting Started
+**9. Deployment.** Rules applied to the plan, scaled by the traffic each post
+handles, assuming one officer can steer about 700 veh/h through a junction:
 
-### Prerequisites
+| Post | Officers | Barricades / signs |
+|---|---|---|
+| Incident site | 2, +1 for high priority, +1 to run the merge when over 600 veh/h still pass a blocked lane | full closure: 1 per closed lane; one lane blocked: 2 per direction (taper) |
+| Diversion start | 1 per 700 veh/h turned (1–3), +1 if the detours are already congested | closed lanes + 1 (or 1 when partly open), and a sign |
+| Upstream split | 1 per 700 veh/h sent away early (1–3) | 2 to channel the lane, and an advance warning sign |
+| Turns | the first turn of every local or upstream route carrying 100+ veh/h, then later turns with 300+ veh/h, at most 6 per direction; 1 per 700 veh/h (1–2) | – |
+| Quieter turns | none | a diversion sign |
 
-| Requirement | Minimum Version |
-| :--- | :--- |
-| Python | 3.11+ |
-| Node.js | 18+ |
-| Git LFS | For serialized model artifacts |
+A *turn* is what a navigation app would announce: a move onto a road with a
+different name where the heading changes by 40° or more, measured over about
+80 m either side. Slip roads and short unnamed connectors count as part of the
+road they lead onto, so a flyover turning into an underpass, a road bending,
+or the kinks of a big junction are not turns.
 
-### 1. Clone & Setup Backend
+So a one-lane breakdown at night gets a site team of two or three, while a
+full closure of an arterial at peak gets a diversion start, an upstream split
+and turn posts. Officers are assigned from stations by minimum total travel
+time. These are explicit rules rather than a trained head-count model because
+no record of real deployments exists.
+
+**10. Duration decides the commitment (predict, then optimise).** The
+clearance model predicts a whole survival curve, S(t) = the chance the road
+is still blocked after t minutes, and the plan uses it three ways:
+
+- *Is a post worth setting up?* A post is ready when its last officer
+  arrives plus 5 minutes of setup. If S(ready) is below 50%, the incident
+  will probably be over first, so the post is skipped, together with the
+  turns and signs that only serve it. The incident site is always staffed.
+- *Relief shifts.* If S(4 h) is at least 25%, the plan asks for relief for
+  every officer.
+- *Expected impact.* Vehicles rerouted, vehicles with no route, vehicle-hours
+  saved and officer-hours, each a per-hour figure times the expected blocked
+  time over the next 12 hours (the area under S).
+
+For an incident that is already in progress the curve is conditioned on how
+long it has lasted, S(a + t) / S(a); start times more than 12 hours old are
+treated as replays of past incidents.
+
+What this changes in practice, on the Bengaluru data: even the shortest
+incident types (breakdowns, accidents; median about 40 minutes) have a
+70–75% chance of still blocking the road after 20 minutes, so posts near
+the incident are almost always worth it, and skipping mostly applies to far
+posts and late in an incident. The bigger difference is in sizing: on the
+same road, a breakdown comes to about 10 officer-hours and no relief, a
+fallen tree to about 60 officer-hours with a relief shift.
+
+**Where machine learning is used, and where it isn't.** The model predicts
+how long an incident will block the road, learned from real close times of
+past incidents and checked on later incidents it never saw. Everything after
+that (detours, the traffic split, posts, which station sends whom) is
+optimisation and explicit rules, because there is no record of past
+diversions or deployments to learn from.
+
+## Results so far
+
+**Clearance-time model**, on the newest 20% of incidents (time split; the
+model never saw them):
+
+| | Model | Kaplan–Meier by cause (baseline) |
+|---|---|---|
+| Ranking (C-index) | **0.696** | 0.679 |
+| Ranking, incidents with a real close time | **0.649** | 0.624 |
+| Median absolute error | **64 min** | 69 min |
+| P90 coverage (ideal 0.90) | 0.93 | – |
+
+Full numbers: `backend/model_artifacts/clearance/clearance_report.json`.
+
+**Diversion optimiser on a synthetic test grid** (simulated evening peak):
+the system-optimal split added 32 vehicle-hours of delay against 57 for the
+shortest-detour plan, with no road above 1.2× capacity. Results on real Bengaluru roads come from the SUMO
+experiment below and go in `backend/reroutz/sim/output/<name>/summary.md`.
+
+## Getting started
+
+Requirements: Python 3.11+, Node.js 18+, Git LFS (the dataset and model files
+are stored with LFS).
 
 ```bash
-# Clone the repository
-git clone https://github.com/Arnav-Xd/reroutz-backend.git
-cd reroutz-backend
+git lfs install
+git clone https://github.com/Arnv-Xd/ReRoutz-AI.git
+cd ReRoutz-AI/backend
 
-# Initialize virtual environment
 python -m venv .venv
-# On Windows:
-.venv\Scripts\activate
-# On Linux/macOS:
-source .venv/bin/activate
+.venv\Scripts\activate            # Windows
+# source .venv/bin/activate       # Linux / macOS
+pip install -r requirements-dev.txt
 
-# Install dependencies
-pip install -r requirements.txt
-
-# Start the FastAPI engine
-python app_integrated.py
+copy .env.example .env            # Windows (cp on Linux/macOS); add a TomTom key if you have one
+python train_clearance_model.py   # ~5 seconds
+python app_integrated.py          # first start downloads the road graph (a few minutes)
 ```
 
-Backend runs at `http://localhost:8000` (Interactive Swagger docs available at `/docs`).
-
-### 2. Setup Frontend
+The API runs at http://127.0.0.1:8000 (interactive docs at `/docs`).
 
 ```bash
-# In a new terminal, navigate to frontend
-cd frontend
-
-# Install Node modules
+cd ../frontend
 npm install
-
-# Start Vite dev server
-npm run dev
+npm run dev                       # http://localhost:5173
 ```
 
-Frontend runs at `http://localhost:5173`.
+**Live traffic** needs a free TomTom key (developer.tomtom.com, no credit
+card). Put it in `backend/.env` as `TOMTOM_API_KEY=...`. The header of the
+app shows whether traffic is `live` or `simulated`.
 
-### 3. Run the ML Pipeline (first time only)
+**Tests:**
 
 ```bash
-python preprocess.py
-python prepare_deployment_dataset.py
-python train_deployment_models.py
+cd backend
+python -m pytest tests -q
 ```
 
----
+**Docker:** `docker compose up --build` (frontend on port 5173, backend on 8000).
+
+## Running the simulation
+
+Needs SUMO: `pip install -r requirements-sim.txt` (installs `eclipse-sumo`,
+`traci` and `sumolib`).
+
+```bash
+cd backend
+
+# 1. road network for a 3x3 km area around Silk Board (left-hand traffic)
+python -m reroutz.sim.network --name silkboard --lat 12.9177 --lon 77.6233 --radius 1500
+
+# 2. traffic demand, calibrated so main roads run at ~55% of free-flow speed (an evening peak)
+python -m reroutz.sim.demand --name silkboard --calibrate --target-speed-ratio 0.55
+
+# 3. experiment: 5 incident locations x 3 seeds x 4 strategies
+python -m reroutz.sim.experiments --name silkboard --incidents 5 --seeds 3
+```
+
+Strategies compared on identical demand and seeds:
+
+| Strategy | What happens to drivers heading for the blocked road |
+|---|---|
+| `none` | Nothing. They queue. |
+| `naive` | Everyone gets the fastest free-flow detour (the original ReRoutz). |
+| `live_app` | Each driver re-plans every minute on current travel times (navigation apps). |
+| `reroutz` | Drivers are given detours so the split follows the optimised plan. |
+
+The summary reports averages with 95% confidence intervals and **paired**
+differences against `naive` (same incident, same seed). It also reports how
+often SUMO rejected a planned route because a turn isn't allowed at a junction
+(those vehicles fall back to SUMO's own rerouting and are counted).
+
+## API reference
+
+| Method | Endpoint | What it does |
+|---|---|---|
+| POST | `/plan-response` | Diversion plan + clearance estimate + deployment order for one incident |
+| POST | `/plan-diversion` | Capacity-aware diversion plan with comparison |
+| POST | `/predict-clearance` | Median / P90 clearance time and chance of clearing within an hour |
+| GET | `/traffic/segment` | Live or simulated speed on the road nearest a point |
+| GET | `/traffic/around` | Congestion on main roads around a point (map overlay) |
+| WS | `/ws` | Live events: `incident_created`, `incident_resolved`, `plan_ready`, `feed_synced` |
+| GET | `/get-dataset` | All incidents |
+| POST | `/create-incident` | Add an incident |
+| POST | `/resolve-incident/{id}` | Close an incident |
+| POST | `/calculate-cluster-diversion` | Baseline: shortest-path detour per approach road |
+| POST | `/calculate-route-diversion` | A→B route avoiding active incidents |
+| POST | `/optimize-patrol-route` | Patrol order (nearest neighbour + 2-opt) |
+| POST | `/predict-deployment`, `/predict-deployment-cluster` | Legacy RandomForest head-count model (trained on proxy labels, kept for comparison) |
+| POST | `/similar-incidents` | TF-IDF search over past incidents |
+| POST | `/plan-event` | Risk score for a planned event |
+| GET | `/analytics-summary` | Charts for the analytics dashboard |
+| GET | `/health` | What is loaded: graph, models, traffic mode, stations, TomTom calls today |
+
+## Project structure
+
+```
+backend/
+  app_integrated.py            FastAPI app and endpoints
+  train_clearance_model.py     trains and evaluates the clearance model
+  reroutz/
+    config.py                  all settings (.env)
+    geo.py
+    graph/                     GraphStore, baseline diversion, patrol (2-opt)
+    traffic/                   TomTom client, cache, simulated traffic, TrafficService
+    storage/                   SQLite: incidents, traffic readings, plans
+    optimizer/                 capacity (BPR), candidate detours, Frank-Wolfe, planner
+    ml/                        clearance data preparation and survival model
+    deploy/                    police stations, deployment planner
+    realtime/                  WebSocket hub, TomTom incident feed
+    sim/                       SUMO network, demand, runner, experiments
+  tests/                       pytest suite (algorithms, storage, traffic, simulation logic)
+  deployment_service.py        legacy RandomForest deployment model
+frontend/
+  src/App.jsx                  state and handlers
+  src/components/              map, response plan panel, analytics, forms
+```
+
+## Limitations
+
+- Per-lane capacities are planning assumptions by road class, not measured
+  Bengaluru values; OSM lane tags are often missing.
+- Only the diverted traffic is optimised; traffic already on the detour roads
+  keeps its routes. The upstream stage diverts at one split point per
+  direction; traffic arriving from side roads between that point and the block
+  is handled by the local detours.
+- The plan comparison (ReRoutz vs naive vs uncoordinated drivers) covers the
+  local detours only.
+- Inferring load from speed through the BPR curve is very sensitive near free
+  flow, so small slowdowns can imply noticeable traffic.
+- Simulated demand is random origin–destination traffic calibrated to one
+  target speed, not real Bengaluru travel patterns.
+- Deployment rules (including 700 veh/h per officer) are assumptions that
+  have not been validated by traffic police.
+- Police station positions are the centre of each station's incident area,
+  not the building address.
+- TomTom's incident feed is thinner in India than in Europe; operator and
+  citizen reports remain the main source.
+

@@ -109,10 +109,10 @@ class SimilarIncidentMatch(BaseModel):
     description: str
     similarity_score: float
     event_type: str
+    event_cause: str
     location: str
-    recommended_personnel: int
-    recommended_barricades: int
-    deployment_tier: str
+    # how long it really took to clear (None when no close time was recorded)
+    cleared_in_minutes: Optional[float] = None
 
 
 class SimilarityResponse(BaseModel):
@@ -137,6 +137,14 @@ class PlanEventResponse(BaseModel):
     recommended_barricades: int
     deployment_tier: str
     deployment_lead_time_hours: float
+
+
+def models_loaded() -> bool:
+    """True once every deployment model artifact has been loaded."""
+    return all(
+        obj is not None
+        for obj in (_builder, _personnel_model, _barricade_model, _tier_model, _tier_encoder)
+    )
 
 
 def load_models() -> None:
@@ -180,6 +188,7 @@ def load_models() -> None:
             _historical_tfidf = _builder.tfidf_vectorizer.transform(combined_texts)
             _historical_rows = df.to_dict("records")
             print(f"Cached {_historical_tfidf.shape[0]} historical incidents for similarity search (from {csv_path}).")
+            _load_clear_times()
         else:
             print("⚠️ Warning: Historical dataset not found for similarity search caching.")
     except Exception as e:
@@ -368,6 +377,25 @@ def build_explanation(req: DeploymentRequest, extras: dict, personnel: int, barr
     return reasons
 
 
+_clear_times: dict = {}
+
+
+def _load_clear_times() -> None:
+    """Real clearance times of past incidents, by id, from the raw dataset."""
+    global _clear_times
+    from reroutz.ml.clearance_data import actual_minutes
+
+    for path in (BASE_DIR / "Data" / "Dataset.csv", BASE_DIR.parent / "Data" / "Dataset.csv"):
+        if path.is_file():
+            try:
+                raw = pd.read_csv(path, low_memory=False)
+                minutes = actual_minutes(raw)
+                _clear_times = {str(i): round(float(m), 1) for i, m in zip(raw["id"], minutes) if pd.notna(m)}
+            except Exception as e:      # a bad file shouldn't take the search down
+                print(f"⚠️ Warning: could not read clearance times: {e}")
+            return
+
+
 @router.post("/similar-incidents", response_model=SimilarityResponse)
 def similar_incidents(req: SimilarityRequest) -> SimilarityResponse:
     if _builder is None or _historical_tfidf is None or not _historical_rows:
@@ -393,33 +421,6 @@ def similar_incidents(req: SimilarityRequest) -> SimilarityResponse:
         score = float(sim_scores[idx])
         row = _historical_rows[idx]
 
-        sim_req_dict = {
-            "lat": float(row.get("lat", 0.0)),
-            "lon": float(row.get("lon", 0.0)),
-            "event_type": str(row.get("event_type", "unplanned")),
-            "event_cause": str(row.get("event_cause", "others")),
-            "priority": str(row.get("priority", "unknown")),
-            "veh_type": str(row.get("veh_type", "others")),
-            "requires_road_closure": bool(row.get("requires_road_closure", False)),
-            "corridor": str(row.get("corridor", "unknown")),
-            "junction": str(row.get("junction", "unknown")),
-            "zone": str(row.get("zone", "unknown")),
-            "description": str(row.get("description", "")),
-            "start_datetime": str(row.get("start_datetime", "")),
-            "expected_duration_minutes": float(row.get("expected_duration_minutes", 60.0))
-        }
-
-        try:
-            frame, _ = _builder.build(sim_req_dict)
-            personnel = max(2, round(float(_personnel_model.predict(frame)[0])))
-            barricades = max(2, round(float(_barricade_model.predict(frame)[0])))
-            tier_idx = _tier_model.predict(frame)[0]
-            tier = str(_tier_encoder.inverse_transform([tier_idx])[0])
-        except Exception:
-            personnel = 2
-            barricades = 2
-            tier = "Low"
-
         desc = str(row.get("description", ""))
         if len(desc) > 60:
             desc = desc[:57] + "..."
@@ -441,10 +442,9 @@ def similar_incidents(req: SimilarityRequest) -> SimilarityResponse:
             description=desc,
             similarity_score=score,
             event_type=str(row.get("event_type", "unknown")),
+            event_cause=str(row.get("event_cause", "unknown")),
             location=loc_label,
-            recommended_personnel=personnel,
-            recommended_barricades=barricades,
-            deployment_tier=tier
+            cleared_in_minutes=_clear_times.get(str(row.get("id", ""))),
         ))
 
     return SimilarityResponse(matches=matches)

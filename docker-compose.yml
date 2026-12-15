@@ -10,6 +10,8 @@ services:
       # Set these in a .env file 
       - SUPABASE_URL=${SUPABASE_URL}
       - SUPABASE_KEY=${SUPABASE_KEY}
+      # free key from developer.tomtom.com; leave empty for simulated traffic
+      - TOMTOM_API_KEY=${TOMTOM_API_KEY:-}
     volumes:
       - ./backend/Data:/app/Data
       - ./backend/model_artifacts:/app/model_artifacts

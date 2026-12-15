@@ -15,7 +15,7 @@ export default function IncidentForm({ open, onToggle, form, onChange, onSubmit,
       >
         <div className="flex items-center gap-2">
           <span className="h-2 w-2 rounded-full bg-emerald-500"></span>
-          <span className="text-xs font-extrabold uppercase tracking-wider text-slate-900">Manual Incident Entry</span>
+          <span className="text-xs font-extrabold uppercase tracking-wider text-slate-900">Report an incident</span>
         </div>
         <span className="text-xs font-mono text-slate-400">{open ? "▲" : "▼"}</span>
       </button>
@@ -25,7 +25,7 @@ export default function IncidentForm({ open, onToggle, form, onChange, onSubmit,
           {mapPoint && (
             <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-2.5 flex items-center gap-2 text-xs text-emerald-800 font-mono">
               <span className="h-2 w-2 rounded-full bg-emerald-600 animate-pulse"></span>
-              <span>PIN: {mapPoint.lat.toFixed(4)}, {mapPoint.lon.toFixed(4)}</span>
+              <span>Location: {mapPoint.lat.toFixed(4)}, {mapPoint.lon.toFixed(4)}</span>
             </div>
           )}
 
@@ -77,7 +77,10 @@ export default function IncidentForm({ open, onToggle, form, onChange, onSubmit,
               onChange={onChange}
               className="rounded"
             />
-            <span className="font-semibold">Requires Road Closure</span>
+            <span>
+              <span className="font-semibold">Road fully closed</span>
+              <span className="block text-[10px] text-slate-500">Leave unticked if only one lane is blocked</span>
+            </span>
           </label>
 
           <div className="grid grid-cols-3 gap-2">

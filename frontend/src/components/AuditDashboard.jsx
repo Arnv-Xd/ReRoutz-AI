@@ -2,33 +2,26 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { getAuditLogs, getAuditStats } from "../api/client.js";
 
 const EVENT_META = {
-  diversion_query: {
-    label: "Detour Route",
+  incident_response_plan: {
+    label: "Response plan",
+    color: "#1d4ed8",
+    bg: "#eff6ff",
+    border: "#bfdbfe",
+    description: "Diversion, clearance time and officers for an incident",
+  },
+  diversion_plan: {
+    label: "Diversion plan",
     color: "#059669",
     bg: "#ecfdf5",
     border: "#a7f3d0",
-    description: "Alternative route searches",
+    description: "Detours and traffic split only",
   },
   route_query: {
-    label: "Custom Route",
+    label: "Route around incidents",
     color: "#475569",
     bg: "#f1f5f9",
     border: "#cbd5e1",
-    description: "Point A to Point B searches",
-  },
-  deployment_prediction: {
-    label: "Staff Prediction",
-    color: "#d97706",
-    bg: "#fffbeb",
-    border: "#fde68a",
-    description: "Police and barricade estimates",
-  },
-  plan_event_risk: {
-    label: "Event Risk Check",
-    color: "#e11d48",
-    bg: "#fff1f2",
-    border: "#fecdd3",
-    description: "Pre-event traffic risk checks",
+    description: "Point A to point B searches",
   },
 };
 
@@ -64,19 +57,6 @@ function Badge({ color, bg, border, children }) {
   );
 }
 
-function RiskBar({ value }) {
-  const pct = Math.min(100, Math.max(0, value));
-  const color = pct >= 75 ? "#e11d48" : pct >= 50 ? "#d97706" : "#059669";
-  return (
-    <div className="flex items-center gap-2">
-      <div className="flex-1 h-2 rounded-full bg-slate-100 overflow-hidden">
-        <div className="h-full rounded-full transition-all" style={{ width: `${pct}%`, backgroundColor: color }} />
-      </div>
-      <span className="text-xs font-mono font-bold" style={{ color }}>{pct.toFixed(1)}</span>
-    </div>
-  );
-}
-
 function Field({ label, value, accent, mono }) {
   return (
     <div>
@@ -89,7 +69,8 @@ function Field({ label, value, accent, mono }) {
 }
 
 function PayloadDetail({ row }) {
-  const meta = EVENT_META[row.event_type] || EVENT_META.diversion_query;
+  // older log entries (from removed features) still open, with a generic label
+  const meta = EVENT_META[row.event_type] || { label: row.event_type, description: "Older entry" };
   const payload = typeof row.payload === "string" ? JSON.parse(row.payload) : row.payload;
 
   return (
@@ -98,52 +79,34 @@ function PayloadDetail({ row }) {
         Log Details · Recorded: {formatTime(row.created_at)}
       </div>
 
-      {row.event_type === "diversion_query" && (
-        <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-          <Field label="Location" value={`${payload.target_lat?.toFixed(4)}, ${payload.target_lon?.toFixed(4)}`} />
-          <Field label="Nearby Incidents" value={payload.cluster_size} />
-          <Field label="Detours Found" value={payload.total_diversions_found} accent="#059669" />
-          <Field label="Blocked Roads" value={payload.gridlock_count} accent={payload.gridlock_count > 0 ? "#e11d48" : undefined} />
+      {row.event_type === "incident_response_plan" && (
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <Field label="Incident" value={payload.incident_id || "—"} mono />
+          <Field label="Result" value={payload.diversion_status} accent={payload.diversion_status === "success" ? "#059669" : "#e11d48"} />
+          <Field label="Officers" value={payload.officers ?? "—"} accent="#1d4ed8" />
+          <Field label="Driver hours saved / hour" value={payload.vehicle_hours_saved_vs_naive ?? "—"} />
+        </div>
+      )}
+
+      {row.event_type === "diversion_plan" && (
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <Field label="Incident" value={payload.incident_id || "—"} mono />
+          <Field label="Result" value={payload.status} accent={payload.status === "success" ? "#059669" : "#e11d48"} />
+          <Field label="Driver hours saved / hour" value={payload.vehicle_hours_saved_vs_naive ?? "—"} />
           <Field label="Speed" value={msLabel(payload.response_time_ms)} />
-          <Field label="Log ID" value={payload.audit_id} mono />
         </div>
       )}
 
       {row.event_type === "route_query" && (
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-          <Field label="Start (Point A)" value={`${payload.start_lat?.toFixed(4)}, ${payload.start_lon?.toFixed(4)}`} />
-          <Field label="End (Point B)" value={`${payload.end_lat?.toFixed(4)}, ${payload.end_lon?.toFixed(4)}`} />
+          <Field label="Start (A)" value={`${payload.start_lat?.toFixed(4)}, ${payload.start_lon?.toFixed(4)}`} />
+          <Field label="End (B)" value={`${payload.end_lat?.toFixed(4)}, ${payload.end_lon?.toFixed(4)}`} />
           <Field label="Status" value={payload.route_status} accent={payload.route_status === "success" ? "#059669" : "#e11d48"} />
           <Field label="Incidents Avoided" value={payload.blocking_incidents_count} />
           <Field label="Speed" value={msLabel(payload.response_time_ms)} />
         </div>
       )}
 
-      {row.event_type === "deployment_prediction" && (
-        <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-          <Field label="Incident ID" value={payload.incident_id} mono />
-          <Field label="Police Recommended" value={payload.recommended_personnel} accent="#059669" />
-          <Field label="Barricades Recommended" value={payload.recommended_barricades} accent="#d97706" />
-          <Field label="Priority Level" value={payload.deployment_tier} accent={payload.deployment_tier === "Critical" ? "#e11d48" : "#d97706"} />
-          <Field label="Road Type" value={payload.is_major_corridor ? "Main Road" : "Side Road"} />
-          <Field label="Speed" value={msLabel(payload.response_time_ms)} />
-        </div>
-      )}
-
-      {row.event_type === "plan_event_risk" && (
-        <div className="space-y-2">
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-            <Field label="Event Type" value={payload.event_type} />
-            <Field label="Preparation Lead Time" value={`${payload.deployment_lead_time_hours || 0} Hours`} accent="#059669" />
-            <Field label="Police Needed" value={payload.recommended_personnel} />
-            <Field label="Barricades Needed" value={payload.recommended_barricades} />
-          </div>
-          <div className="pt-2">
-            <span className="text-[10px] text-slate-400 uppercase font-semibold">Traffic Risk Score</span>
-            <RiskBar value={payload.pre_event_risk_index} />
-          </div>
-        </div>
-      )}
     </div>
   );
 }

@@ -1,0 +1,5 @@
+-r requirements.txt
+# SUMO traffic simulator and its Python clients (only needed for the evaluation)
+eclipse-sumo>=1.20
+traci>=1.20
+sumolib>=1.20

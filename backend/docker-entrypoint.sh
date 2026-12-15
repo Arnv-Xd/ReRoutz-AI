@@ -16,4 +16,9 @@ if [ ! -f model_artifacts/personnel_model.joblib ] \
     python train_deployment_models.py --artifacts-dir model_artifacts
 fi
 
+if [ ! -f model_artifacts/clearance/clearance_model.joblib ]; then
+    echo "Training the clearance-time model..."
+    python train_clearance_model.py
+fi
+
 exec uvicorn app_integrated:app --host 0.0.0.0 --port ${PORT:-8000}

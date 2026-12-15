@@ -1,6 +1,17 @@
-﻿__pycache__/
+__pycache__/
 *.pyc
 .venv/
 cache/
 *.json.cache
 .DS_Store
+
+# ReRoutz runtime files
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+.env
+reroutz/sim/output/
+.pytest_cache/
+model_artifacts/clearance/*.joblib
+

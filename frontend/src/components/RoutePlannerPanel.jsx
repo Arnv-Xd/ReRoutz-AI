@@ -10,11 +10,10 @@ export default function RoutePlannerPanel({
   onClear,
 }) {
   function toggleLabel() {
-    if (calculating) return "Finding Route...";
-    if (!routeMode && !routeStart) return "Find New Route";
-    if (routeMode && !routeStart) return "Pick Point A on Map";
-    if (routeMode && routeStart && !routeEnd) return "Pick Point B on Map";
-    return "Find New Route";
+    if (calculating) return "Finding a route...";
+    if (routeMode && !routeStart) return "Click the start (A)";
+    if (routeMode && routeStart && !routeEnd) return "Click the end (B)";
+    return routeStart ? "New route" : "Pick two points";
   }
 
   const isActive = routeMode || calculating;
@@ -23,16 +22,9 @@ export default function RoutePlannerPanel({
     <section className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-3">
       <div className="flex items-center justify-between">
         <div>
-          <h2 className="text-xs font-bold uppercase tracking-wider text-slate-900">Point-to-Point Route</h2>
-          <p className="text-[11px] text-slate-500">Find a route between two points</p>
+          <h2 className="text-xs font-bold uppercase tracking-wider text-slate-900">Route around incidents</h2>
+          <p className="text-[11px] text-slate-500">For an ambulance, VIP or patrol: the fastest way between two points that avoids active incidents</p>
         </div>
-        <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
-          isActive 
-            ? "bg-amber-50 text-amber-700 border-amber-200" 
-            : "bg-slate-50 text-slate-500 border-slate-200"
-        }`}>
-          {isActive ? "ACTIVE" : "IDLE"}
-        </span>
       </div>
 
       <div className="flex gap-2">
@@ -58,7 +50,7 @@ export default function RoutePlannerPanel({
           disabled={calculating}
           className="py-2.5 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition border border-slate-200 disabled:opacity-50"
         >
-          Reset
+          Clear
         </button>
       </div>
 

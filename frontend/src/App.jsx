@@ -1,14 +1,17 @@
 import { useEffect, useMemo, useState } from "react";
 import {
-  calculateClusterDiversion,
   calculateRouteDiversion,
   getDataset,
   createIncident,
   resolveIncident,
-  predictDeploymentCluster,
   findSimilarIncidents,
   optimizePatrolRoute,
+  planResponse,
+  getTrafficAround,
+  getHealth,
+  connectEvents,
 } from "./api/client.js";
+import ResponsePlanPanel from "./components/ResponsePlanPanel.jsx";
 import DiversionResultsPanel from "./components/DiversionResultsPanel.jsx";
 import IncidentForm from "./components/IncidentForm.jsx";
 import MapView from "./components/MapView.jsx";
@@ -157,29 +160,7 @@ function deploymentPayloadFromIncident(incident) {
   };
 }
 
-function normalizeDiversionResult(result) {
-  const diversions = Array.isArray(result?.diversions)
-    ? result.diversions.map((diversion) => {
-        const coordinates = Array.isArray(diversion.coordinates)
-          ? diversion.coordinates
-              .map((point) => [Number(point?.[0]), Number(point?.[1])])
-              .filter(([lat, lon]) => Number.isFinite(lat) && Number.isFinite(lon))
-          : [];
-
-        return {
-          ...diversion,
-          coordinates,
-          status: diversion.status === "success" && coordinates.length >= 2 ? "success" : diversion.status || "gridlock",
-        };
-      })
-    : [];
-
-  return {
-    ...result,
-    diversions,
-    total_diversions: diversions.filter((diversion) => diversion.status === "success").length,
-  };
-}
+const ROUTE_HINT = "Press the button, then click a start point and an end point on the map.";
 
 export default function App() {
   const [allIncidents, setAllIncidents] = useState([]);
@@ -192,25 +173,28 @@ export default function App() {
   const [selectedName, setSelectedName] = useState("");
   const [selectedTarget, setSelectedTarget] = useState(null);
   const [clusterCount, setClusterCount] = useState(0);
-  const [diversionResult, setDiversionResult] = useState(null);
-  const [deploymentResult, setDeploymentResult] = useState(null);
   const [similarEventsResult, setSimilarEventsResult] = useState(null);
   const [formOpen, setFormOpen] = useState(false);
   const [form, setForm] = useState(defaultForm);
   const [submittingForm, setSubmittingForm] = useState(false);
-  const [selectedPathIndex, setSelectedPathIndex] = useState(null);
 
   const [routeMode, setRouteMode] = useState(false);
   const [routeStart, setRouteStart] = useState(null);
   const [routeEnd, setRouteEnd] = useState(null);
   const [routeResult, setRouteResult] = useState(null);
   const [routeCalculating, setRouteCalculating] = useState(false);
-  const [routeStatus, setRouteStatus] = useState("Click 'Find New Route', then pick Point A and Point B on the map.");
+  const [routeStatus, setRouteStatus] = useState(ROUTE_HINT);
 
   const [patrolRouteResult, setPatrolRouteResult] = useState(null);
   const [isGeneratingPatrol, setIsGeneratingPatrol] = useState(false);
 
   const [currentView, setCurrentView] = useState("map");
+
+  const [responsePlan, setResponsePlan] = useState(null);
+  const [showTraffic, setShowTraffic] = useState(false);
+  const [trafficRoads, setTrafficRoads] = useState([]);
+  const [trafficMode, setTrafficMode] = useState("");
+  const [liveConnected, setLiveConnected] = useState(false);
 
   async function fetchDataset() {
     try {
@@ -231,9 +215,52 @@ export default function App() {
 
   useEffect(() => {
     fetchDataset();
-    const interval = setInterval(fetchDataset, 15000);
+    // the WebSocket below pushes changes; this slow poll is only a safety net
+    const interval = setInterval(fetchDataset, 60000);
     return () => clearInterval(interval);
   }, []);
+
+  useEffect(() => {
+    const refreshOn = new Set(["incident_created", "incident_resolved", "feed_synced"]);
+    return connectEvents(
+      (event) => {
+        if (refreshOn.has(event.type)) fetchDataset();
+      },
+      setLiveConnected,
+    );
+  }, []);
+
+  useEffect(() => {
+    getHealth()
+      .then((h) => setTrafficMode(h.traffic_mode || ""))
+      .catch(() => setTrafficMode(""));
+  }, []);
+
+  // live traffic colours around the selected incident (or the city centre), refreshed every minute
+  useEffect(() => {
+    if (!showTraffic) {
+      setTrafficRoads([]);
+      return undefined;
+    }
+    const lat = selectedTarget ? Number(selectedTarget.lat) : 12.9716;
+    const lon = selectedTarget ? Number(selectedTarget.lon) : 77.5946;
+    let cancelled = false;
+    const load = () =>
+      getTrafficAround(lat, lon, 1500)
+        .then((res) => {
+          if (!cancelled) {
+            setTrafficRoads(res.roads || []);
+            setTrafficMode(res.mode || "");
+          }
+        })
+        .catch((err) => !cancelled && setError(`Traffic layer: ${err.message}`));
+    load();
+    const interval = setInterval(load, 60000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [showTraffic, selectedTarget]);
 
   const mapIncidents = useMemo(() => {
     if (!allIncidents.length) return [];
@@ -283,73 +310,44 @@ export default function App() {
     });
   }
 
-  async function runDiversion(incident, clusterOverride) {
+  async function runPlanResponse(incident) {
     const lat = Number(incident.latitude ?? incident.lat);
     const lon = Number(incident.longitude ?? incident.lon);
     if (!Number.isFinite(lat) || !Number.isFinite(lon)) throw new Error("Incident location is invalid.");
-
-    const cluster = clusterOverride ?? localClusterFor(lat, lon);
-    const clusterPayload = cluster.map((item) => ({
-      lat: Number(item.latitude ?? item.lat),
-      lon: Number(item.longitude ?? item.lon),
-    }));
+    const others = localClusterFor(lat, lon)
+      .filter((i) => i.id !== incident.id)
+      .map((i) => ({ lat: Number(i.latitude ?? i.lat), lon: Number(i.longitude ?? i.lon) }));
+    const base = deploymentPayloadFromIncident(incident);
 
     setSelectedTarget({ lat, lon });
-    setClusterCount(clusterPayload.length);
-    setSelectedPathIndex(null);
-    setStatus(`Calculating diversion routes for ${incident.id || "selected point"}...`);
-
-    const response = await calculateClusterDiversion({
-      target: { lat, lon },
-      active_cluster: clusterPayload,
+    setClusterCount(others.length + 1);
+    setPatrolRouteResult(null);
+    setStatus(`Planning the response for ${incident.id || "the selected point"}...`);
+    const plan = await planResponse({
+      incident: { lat, lon },
+      incident_id: incident.id ? String(incident.id) : null,
+      active_cluster: others,
+      event_cause: base.event_cause,
+      event_type: base.event_type,
+      priority: base.priority,
+      veh_type: base.veh_type,
+      requires_road_closure: base.requires_road_closure,
+      description: base.description,
+      start_datetime: base.start_datetime,
     });
-    const result = normalizeDiversionResult(response);
-    setDiversionResult(result);
+    setResponsePlan(plan);
     setStatus("");
-    return result;
+    return plan;
   }
 
-  async function runDeployment(incident) {
-    setStatus(`Predicting police and barricade requirements for ${incident.id || "selected point"}...`);
-    const lat = Number(incident.latitude ?? incident.lat);
-    const lon = Number(incident.longitude ?? incident.lon);
-
-    const clusterIncidents = localClusterFor(lat, lon);
-    const targetPayload = deploymentPayloadFromIncident(incident);
-    const clusterPayloads = clusterIncidents.map(deploymentPayloadFromIncident);
-
-    const result = await predictDeploymentCluster({
-      target: targetPayload,
-      active_cluster: clusterPayloads.length > 0 ? clusterPayloads : [targetPayload],
-      radius_km: radiusKm,
-    });
-
-    setDeploymentResult(result);
-    setSelectedTarget({ lat, lon });
-    setStatus("");
-    return result;
-  }
-
-  async function handleCalculateDiversion(incident) {
+  async function handlePlanResponse(incident) {
     setError("");
     setSelectedName(incident.id || "Live Incident");
-    setDeploymentResult(null);
     clearRoute();
     try {
-      await runDiversion(incident);
+      await runPlanResponse(incident);
     } catch (err) {
-      setError(`Error: ${err.message}`);
-      setStatus("");
-    }
-  }
-
-  async function handleRecommendDeployment(incident) {
-    setError("");
-    setSelectedName(incident.id || "Live Incident");
-    try {
-      await runDeployment(incident);
-    } catch (err) {
-      setError(`Could not compute deployment: ${err.message}`);
+      setError(`Could not plan response: ${err.message}`);
       setStatus("");
     }
   }
@@ -465,15 +463,12 @@ export default function App() {
         setForm(defaultForm);
         setFormOpen(false);
         setSubmittingForm(false);
-        setStatus("Incident active. Computing routes and deployment...");
+        setStatus("Incident active. Planning diversion and deployment...");
 
-        runDiversion(createdIncident, [createdIncident]).catch((err) => console.warn("Diversion warning:", err));
-        runDeployment(createdIncident)
-          .then(() => setStatus(""))
-          .catch((err) => {
-            console.warn("Deployment warning:", err);
-            setStatus("");
-          });
+        runPlanResponse(createdIncident).catch((err) => {
+          setError(`Could not plan response: ${err.message}`);
+          setStatus("");
+        });
       } else {
         throw new Error(res.message || "Failed to persist incident.");
       }
@@ -539,8 +534,8 @@ export default function App() {
   }
 
   function handleClearAll() {
-    setDeploymentResult(null);
-    setDiversionResult(null);
+    setResponsePlan(null);
+    setClusterCount(0);
     setPatrolRouteResult(null);
     setSimilarEventsResult(null);
     setRouteResult(null);
@@ -554,7 +549,7 @@ export default function App() {
   function toggleRouteMode() {
     clearRoute();
     setRouteMode(true);
-    setRouteStatus("Click Point A (start) on the map.");
+    setRouteStatus("Click where the trip starts.");
   }
 
   function clearRoute() {
@@ -563,7 +558,7 @@ export default function App() {
     setRouteEnd(null);
     setRouteResult(null);
     setRouteCalculating(false);
-    setRouteStatus("Click 'Find New Route', then pick Point A and Point B on the map.");
+    setRouteStatus(ROUTE_HINT);
   }
 
   async function handleRoutePlanClick(latlng) {
@@ -571,14 +566,14 @@ export default function App() {
 
     if (!routeStart) {
       setRouteStart({ lat: latlng.lat, lon: latlng.lng });
-      setRouteStatus("Point A set. Now click Point B (destination) on the map.");
+      setRouteStatus("Start set (A). Now click where the trip ends.");
     } else if (!routeEnd) {
       const end = { lat: latlng.lat, lon: latlng.lng };
       setRouteEnd(end);
       setRouteMode(false);
 
       setRouteCalculating(true);
-      setRouteStatus("Finding clear route avoiding active traffic blockages...");
+      setRouteStatus("Finding a route around the active incidents...");
 
       const blocking = getBlockingIncidents(routeStart, end);
       const blockingPayload = blocking.map((inc) => ({
@@ -595,15 +590,19 @@ export default function App() {
         setRouteResult({ ...data, blockingCount: blockingPayload.length });
 
         if (data.status === "success") {
-          setRouteStatus(`Route found! Avoided ${blockingPayload.length} incident(s).`);
+          setRouteStatus(
+            blockingPayload.length
+              ? `Route found. It goes around ${blockingPayload.length} active incident${blockingPayload.length === 1 ? "" : "s"}.`
+              : "Route found. No active incidents on the way.",
+          );
         } else if (data.status === "gridlock") {
-          setRouteStatus(`Heavy traffic! No clear route available around ${blockingPayload.length} incidents.`);
+          setRouteStatus("No way through: every route between these points is blocked by an incident.");
         } else {
-          setRouteStatus(`Response: ${data.message || "Unknown status."}`);
+          setRouteStatus(data.message || "Could not find a route.");
         }
       } catch (err) {
         setRouteResult({ status: "error", message: err.message });
-        setRouteStatus(`Error: ${err.message}`);
+        setRouteStatus(`Could not find a route: ${err.message}`);
       } finally {
         setRouteCalculating(false);
       }
@@ -642,8 +641,23 @@ export default function App() {
         </nav>
 
         <div className="flex items-center gap-3">
+          {trafficMode && (
+            <span
+              className={`text-[10px] font-bold uppercase px-2 py-1 rounded-lg border ${
+                trafficMode === "live"
+                  ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                  : "bg-amber-50 text-amber-700 border-amber-200"
+              }`}
+              title="Live: TomTom readings. Estimated: worked out from the time of day and the type of road."
+            >
+              Traffic: {trafficMode === "live" ? "live" : "estimated"}
+            </span>
+          )}
           <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-50 border border-slate-200 text-xs">
-            <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse"></span>
+            <span
+              className={`h-2 w-2 rounded-full ${liveConnected ? "bg-emerald-500 animate-pulse" : "bg-slate-300"}`}
+              title={liveConnected ? "Live updates connected" : "Live updates offline, refreshing every minute"}
+            ></span>
             <span className="text-slate-500 font-medium">Active Incidents:</span>
             <span className="font-mono font-bold text-slate-900">{activeIncidents.length}</span>
           </div>
@@ -676,6 +690,17 @@ export default function App() {
               />
 
               <RadiusSlider value={radiusKm} onChange={setRadiusKm} />
+
+              <label className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs">
+                <span>
+                  <span className="block font-bold text-slate-800">Show traffic</span>
+                  <span className="text-[10px] text-slate-500">
+                    Colours main roads green to red by how busy they are, within 1.5 km of the selected incident
+                    (updates every minute)
+                  </span>
+                </span>
+                <input type="checkbox" checked={showTraffic} onChange={(e) => setShowTraffic(e.target.checked)} />
+              </label>
 
               <RoutePlannerPanel
                 routeMode={routeMode}
@@ -711,11 +736,8 @@ export default function App() {
               incidents={mapIncidents}
               selectedTarget={selectedTarget}
               radiusKm={radiusKm}
-              diversionResult={diversionResult}
               formOpen={formOpen}
               onMapClick={handleMapClick}
-              onCalculateDiversion={handleCalculateDiversion}
-              onRecommendDeployment={handleRecommendDeployment}
               onFindSimilarEvents={handleFindSimilarEvents}
               onResolveIncident={handleResolveIncident}
               routeMode={routeMode}
@@ -724,18 +746,19 @@ export default function App() {
               routeResult={routeResult}
               patrolRouteResult={patrolRouteResult}
               onRoutePlanClick={handleRoutePlanClick}
-              selectedPathIndex={selectedPathIndex}
+              onPlanResponse={handlePlanResponse}
+              responsePlan={responsePlan}
+              trafficRoads={trafficRoads}
             />
           </main>
 
           <aside className="w-96 bg-white border-l border-slate-200 shrink-0 flex flex-col z-10">
-            <div className="flex-1 overflow-y-auto custom-scrollbar p-4">
+            <div className="flex-1 overflow-y-auto custom-scrollbar p-4 space-y-4">
+              <ResponsePlanPanel plan={responsePlan} onClear={() => setResponsePlan(null)} />
               <DiversionResultsPanel
                 status={status}
                 selectedName={selectedName}
                 clusterCount={clusterCount}
-                diversionResult={diversionResult}
-                deploymentResult={deploymentResult}
                 similarEventsResult={similarEventsResult}
                 patrolRouteResult={patrolRouteResult}
                 isGeneratingPatrol={isGeneratingPatrol}
@@ -744,13 +767,9 @@ export default function App() {
                 routeMode={routeMode}
                 error={error}
                 onClearAll={handleClearAll}
-                onClearDeployment={() => setDeploymentResult(null)}
-                onClearDiversion={() => setDiversionResult(null)}
                 onClearSimilarEvents={() => setSimilarEventsResult(null)}
                 onClearPatrolRoute={() => setPatrolRouteResult(null)}
                 onClearPointToPoint={clearRoute}
-                selectedPathIndex={selectedPathIndex}
-                onSelectPath={setSelectedPathIndex}
               />
             </div>
           </aside>

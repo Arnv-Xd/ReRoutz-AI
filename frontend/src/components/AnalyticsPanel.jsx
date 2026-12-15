@@ -98,7 +98,7 @@ export default function AnalyticsPanel() {
       <div className="flex h-full items-center justify-center p-8 text-slate-500">
         <div className="flex items-center gap-3">
           <span className="h-4 w-4 rounded-full border-2 border-emerald-600 border-t-transparent animate-spin"></span>
-          <span className="text-sm font-medium">Aggregating corridor analytics...</span>
+          <span className="text-sm font-medium">Loading analytics...</span>
         </div>
       </div>
     );
@@ -116,8 +116,8 @@ export default function AnalyticsPanel() {
     return (
       <div className="flex h-full items-center justify-center p-8 text-slate-500 text-center">
         <div>
-          <h2 className="text-base font-bold text-slate-800 mb-1">No Incidents Found</h2>
-          <p className="text-xs">No telemetry records available in the dataset.</p>
+          <h2 className="text-base font-bold text-slate-800 mb-1">No incidents found</h2>
+          <p className="text-xs">There are no incident records to show.</p>
         </div>
       </div>
     );
@@ -127,18 +127,27 @@ export default function AnalyticsPanel() {
     <div className="h-full overflow-y-auto custom-scrollbar p-6 space-y-6 max-w-7xl mx-auto">
       <div className="flex items-center justify-between pb-4 border-b border-slate-200">
         <div>
-          <h2 className="text-xl font-black text-slate-900 tracking-tight">Traffic Operations & Deployment Analytics</h2>
-          <p className="text-xs text-slate-500 mt-0.5">Telemetry aggregated across all historical records and active live incidents</p>
+          <h2 className="text-xl font-black text-slate-900 tracking-tight">Incident analytics</h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            From the incident records, {data.window_start} to {data.window_end}. Bengaluru time.
+          </p>
         </div>
-        <div className="bg-emerald-50 border border-emerald-200 px-4 py-2 rounded-xl text-emerald-800 text-xs font-bold font-mono">
-          Total Incidents: {data.incident_count_in_window}
+        <div className="flex gap-2">
+          <div className="bg-emerald-50 border border-emerald-200 px-4 py-2 rounded-xl text-emerald-800 text-xs font-bold">
+            {data.incident_count_in_window.toLocaleString("en-IN")} incidents
+          </div>
+          {data.clearance_summary?.median_minutes != null && (
+            <div className="bg-blue-50 border border-blue-200 px-4 py-2 rounded-xl text-blue-800 text-xs font-bold">
+              Typical clear time {Math.round(data.clearance_summary.median_minutes)} min
+            </div>
+          )}
         </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Incident Volume over Time */}
         <section className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm">
-          <h3 className="text-xs font-bold text-slate-800 uppercase tracking-wider mb-4">Incident Volume over Time</h3>
+          <h3 className="text-xs font-bold text-slate-800 uppercase tracking-wider mb-4">Incidents per day</h3>
           <div className="h-[240px] w-full">
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={data.incident_volume_timeseries} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
@@ -152,41 +161,51 @@ export default function AnalyticsPanel() {
           </div>
         </section>
 
-        {/* Personnel & Barricades Trend */}
+        {/* How long incidents took to clear */}
         <section className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm">
-          <h3 className="text-xs font-bold text-slate-800 uppercase tracking-wider mb-4">Personnel & Barricade Sizing Trend</h3>
-          <div className="h-[240px] w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={data.avg_personnel_barricades_trend} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
-                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
-                <XAxis dataKey="date" tick={{ fontSize: 10, fill: "#64748b" }} axisLine={false} tickLine={false} />
-                <YAxis tick={{ fontSize: 10, fill: "#64748b" }} axisLine={false} tickLine={false} />
-                <Tooltip contentStyle={{ borderRadius: "12px", border: "1px solid #e2e8f0", fontSize: "12px" }} />
-                <Legend wrapperStyle={{ fontSize: "11px", paddingTop: "8px" }} />
-                <Line type="monotone" dataKey="recommended_personnel" name="Personnel" stroke="#7c3aed" strokeWidth={2.5} dot={{ r: 3 }} />
-                <Line type="monotone" dataKey="recommended_barricades" name="Barricades" stroke="#d97706" strokeWidth={2.5} dot={{ r: 3 }} />
-              </LineChart>
-            </ResponsiveContainer>
-          </div>
+          <h3 className="text-xs font-bold text-slate-800 uppercase tracking-wider mb-1">How long incidents took to clear</h3>
+          <p className="text-[11px] text-slate-500 mb-3">
+            Median minutes per week, from the {data.clearance_summary?.with_recorded_close?.toLocaleString("en-IN")} incidents
+            with a recorded close time
+          </p>
+          {data.clearance_trend.length === 0 ? (
+            <p className="text-xs text-slate-500 py-8 text-center">Not enough recorded close times in this period.</p>
+          ) : (
+            <div className="h-[220px] w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <LineChart data={data.clearance_trend} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
+                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
+                  <XAxis dataKey="week" tick={{ fontSize: 10, fill: "#64748b" }} axisLine={false} tickLine={false} />
+                  <YAxis tick={{ fontSize: 10, fill: "#64748b" }} axisLine={false} tickLine={false} unit=" m" />
+                  <Tooltip
+                    contentStyle={{ borderRadius: "12px", border: "1px solid #e2e8f0", fontSize: "12px" }}
+                    formatter={(v, _n, p) => [`${Math.round(v)} min (${p.payload.incidents} incidents)`, "Median"]}
+                    labelFormatter={(w) => `Week of ${w}`}
+                  />
+                  <Line type="monotone" dataKey="median_minutes" name="Median clear time" stroke="#2563eb" strokeWidth={2.5} dot={{ r: 3 }} />
+                </LineChart>
+              </ResponsiveContainer>
+            </div>
+          )}
         </section>
 
-        {/* Severity Tier Distribution */}
+        {/* Priority */}
         <section className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm">
-          <h3 className="text-xs font-bold text-slate-800 uppercase tracking-wider mb-4">Severity Tier Distribution</h3>
+          <h3 className="text-xs font-bold text-slate-800 uppercase tracking-wider mb-4">Incidents by priority</h3>
           <div className="h-[240px] w-full flex items-center justify-center">
             <ResponsiveContainer width="100%" height="100%">
               <PieChart>
                 <Pie
-                  data={data.severity_tier_distribution}
+                  data={data.priority_distribution}
                   dataKey="count"
-                  nameKey="deployment_tier"
+                  nameKey="priority"
                   cx="50%"
                   cy="50%"
                   innerRadius={55}
                   outerRadius={85}
                   paddingAngle={3}
                 >
-                  {data.severity_tier_distribution.map((entry, index) => (
+                  {data.priority_distribution.map((entry, index) => (
                     <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />
                   ))}
                 </Pie>
@@ -199,7 +218,7 @@ export default function AnalyticsPanel() {
 
         {/* Incident Type Breakdown */}
         <section className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm">
-          <h3 className="text-xs font-bold text-slate-800 uppercase tracking-wider mb-4">Incident Cause Distribution</h3>
+          <h3 className="text-xs font-bold text-slate-800 uppercase tracking-wider mb-4">Incidents by cause</h3>
           <div className="h-[240px] w-full">
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={data.incident_type_breakdown} layout="vertical" margin={{ top: 0, right: 20, left: 30, bottom: 0 }}>
@@ -215,7 +234,7 @@ export default function AnalyticsPanel() {
 
         {/* Top Hotspot Corridors */}
         <section className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm lg:col-span-2">
-          <h3 className="text-xs font-bold text-slate-800 uppercase tracking-wider mb-4">Top Congestion Hotspots (Corridors)</h3>
+          <h3 className="text-xs font-bold text-slate-800 uppercase tracking-wider mb-4">Corridors with the most incidents</h3>
           <div className="h-[260px] w-full">
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={data.top_hotspot_corridors} layout="vertical" margin={{ top: 0, right: 20, left: 60, bottom: 0 }}>
@@ -231,7 +250,7 @@ export default function AnalyticsPanel() {
 
         {/* Temporal Pattern Heatmap */}
         <section className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm lg:col-span-2">
-          <h3 className="text-xs font-bold text-slate-800 uppercase tracking-wider mb-4">Temporal Congestion Pattern (Day vs Hour)</h3>
+          <h3 className="text-xs font-bold text-slate-800 uppercase tracking-wider mb-4">When incidents happen (day and hour)</h3>
           <HeatmapGrid data={data.temporal_pattern_heatmap} />
         </section>
       </div>

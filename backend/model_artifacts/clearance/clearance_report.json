@@ -1,0 +1,43 @@
+{
+  "data": {
+    "incidents": 4217,
+    "observed": 2790,
+    "censored": 1427,
+    "observed_median_min": 52.7,
+    "auto_closed_dropped": 3957
+  },
+  "split": {
+    "type": "time",
+    "train": 3373,
+    "test": 844,
+    "test_starts": "2024-03-19 10:41:29.927000+00:00"
+  },
+  "test_metrics": {
+    "c_index": {
+      "model": 0.6961,
+      "baseline_km_by_cause": 0.6785
+    },
+    "c_index_exact_end_only": {
+      "model": 0.6494,
+      "baseline_km_by_cause": 0.6237
+    },
+    "median_abs_error_min": {
+      "model": 64.2,
+      "baseline_km_by_cause": 69.3
+    },
+    "mean_abs_error_min": {
+      "model": 1652.7,
+      "baseline_km_by_cause": 1653.2
+    },
+    "p90_coverage": 0.933,
+    "graded_incidents": 505
+  },
+  "notes": [
+    "Censored = still active at the last update, or longer than 7 days.",
+    "Rows closed by the system timeout (no close time, no closed_by_id) are dropped.",
+    "Errors are measured only on test incidents with a real closed/resolved timestamp.",
+    "Location features were dropped: they lowered the C-index on the time split.",
+    "The saved model is refit on all data after evaluation."
+  ],
+  "train_seconds": 0.8
+}

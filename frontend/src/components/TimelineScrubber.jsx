@@ -28,9 +28,9 @@ export default function TimelineScrubber({ minTime, maxTime, value, disabled, on
         <div>
           <div className="flex items-center gap-1.5">
             <span className="h-2 w-2 rounded-full bg-emerald-500"></span>
-            <h2 className="text-xs font-bold text-slate-900 uppercase tracking-wider">Time Filter</h2>
+            <h2 className="text-xs font-bold text-slate-900 uppercase tracking-wider">Time</h2>
           </div>
-          <p className="text-[11px] text-slate-500 mt-0.5">Filter incidents across simulation history</p>
+          <p className="text-[11px] text-slate-500 mt-0.5">Drag to see which incidents were active at any moment</p>
         </div>
         <span className="shrink-0 rounded-lg bg-emerald-50 border border-emerald-200 px-2.5 py-1 font-mono text-[11px] font-bold text-emerald-800">
           {display}
