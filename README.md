@@ -195,8 +195,30 @@ Full numbers: `backend/model_artifacts/clearance/clearance_report.json`.
 
 **Diversion optimiser on a synthetic test grid** (simulated evening peak):
 the system-optimal split added 32 vehicle-hours of delay against 57 for the
-shortest-detour plan, with no road above 1.2× capacity. Results on real Bengaluru roads come from the SUMO
-experiment below and go in `backend/reroutz/sim/output/<name>/summary.md`.
+shortest-detour plan, with no road above 1.2× capacity.
+
+**SUMO microsimulation, Silk Board** (3×3 km of real roads, main roads at
+about 47% of free-flow speed; 5 incident locations × 3 seeds × 4 strategies,
+each incident blocking one road for 30 minutes):
+
+| Strategy | Time lost, veh·h (mean ± 95% CI) | Beat naive (paired runs) |
+|---|---|---|
+| No diversion | 66.9 ± 10.4 | 8 of 15 |
+| Naive (fastest free-flow detour) | 68.0 ± 13.6 | – |
+| Live app (re-plans on current travel times) | 73.3 ± 19.1 | 9 of 15 |
+| **ReRoutz** | **61.5 ± 15.0** | **9 of 15** |
+
+ReRoutz had the lowest average delay, 10% below naive and 16% below the
+live-app strategy, with a median paired saving of 4.4 veh·h against naive.
+With 15 runs the difference is **not statistically significant** (Wilcoxon
+signed-rank p = 0.28): runs vary a lot, and a few end in gridlock whatever
+the strategy. Two other observations, also not significant: the live-app
+strategy did worse than naive on average, which fits drivers herding onto
+the same "fastest" detour; and at this congestion every diversion strategy
+had more vehicles teleported out of gridlock (35–48 per run) than no
+diversion (13). SUMO rejected 44 of 1,598 planned routes (2.8%), which fell
+back to SUMO's own rerouting. More seeds and areas are needed for a firm
+conclusion.
 
 ## Getting started
 
@@ -330,7 +352,8 @@ frontend/
 - Inferring load from speed through the BPR curve is very sensitive near free
   flow, so small slowdowns can imply noticeable traffic.
 - Simulated demand is random origin–destination traffic calibrated to one
-  target speed, not real Bengaluru travel patterns.
+  target speed, not real Bengaluru travel patterns. The simulation covers one
+  area with 15 runs per strategy, too few to show a significant difference.
 - Deployment rules (including 700 veh/h per officer) are assumptions that
   have not been validated by traffic police.
 - Police station positions are the centre of each station's incident area,
