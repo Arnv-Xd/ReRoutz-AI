@@ -87,8 +87,18 @@ def test_quiet_later_turns_get_a_sign_not_an_officer():
     n = store.nearest_node
     first, second = n(*latlon(1, 1)), n(*latlon(1, 3))
     posts = _Posts(store)
-    _turns(posts, [{"flow_vph": 150, "turns": [{"node": first, "onto": "A"}, {"node": second, "onto": "B"}]}], limit=6)
+    _turns(posts, [{"flow_vph": 250, "turns": [{"node": first, "onto": "A"}, {"node": second, "onto": "B"}]}], limit=6)
     assert [(p.kind, p.officers) for p in posts.points] == [("turn", 1), ("sign", 0)]
+
+
+def test_a_quiet_route_gets_signs_even_at_its_first_turn():
+    from reroutz.deploy.planner import _Posts, _turns
+
+    store = GraphStore(make_grid(5, 5))
+    n = store.nearest_node
+    posts = _Posts(store)
+    _turns(posts, [{"flow_vph": 150, "turns": [{"node": n(*latlon(1, 1)), "onto": "A"}]}], limit=6)
+    assert [(p.kind, p.officers, p.signs) for p in posts.points] == [("sign", 0, 1)]
 
 
 def test_quiet_partial_closure_needs_a_small_team():
@@ -169,6 +179,17 @@ def test_home_station_leads_even_if_a_neighbour_is_a_little_closer(store):
     # without a home station, the nearer one is sent
     assign_officers(store, posts, [home, other])
     assert posts[0].assigned[0]["station"] == "Other"
+
+
+def test_home_officers_go_to_the_core_posts_first(store):
+    # Home is right next to the turn, Other right next to the site; Home has only enough
+    # officers for one post, and it should be the site, not the turn
+    site = ControlPoint("incident", store.nearest_node(*latlon(0, 0)), *latlon(0, 0), officers=3, barricades=0)
+    turn = ControlPoint("turn", store.nearest_node(*latlon(4, 4)), *latlon(4, 4), officers=1, barricades=0)
+    home, other = station("Home", (4, 3), officers=3), station("Other", (0, 1))
+    assign_officers(store, [site, turn], [home, other], home=0)
+    assert site.assigned == [{"station": "Home", "officers": 3, "eta_min": site.assigned[0]["eta_min"]}]
+    assert [a["station"] for a in turn.assigned] == ["Other"]
 
 
 def test_home_station_is_the_nearest_area_centre(store):

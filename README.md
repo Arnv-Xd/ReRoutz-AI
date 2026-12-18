@@ -36,7 +36,7 @@ It is a planning tool for a traffic control room: it suggests, a person decides.
 | **Comparison built in** | Every plan is compared with "everyone takes the shortest detour" and with "drivers choose for themselves", in added vehicle-hours. |
 | **Live traffic** | TomTom Traffic Flow speeds per road (free tier), cached, budgeted and with a circuit breaker. Without a key it runs on a clearly labelled simulated traffic model. |
 | **Clearance-time prediction** | A survival model trained on 8,000+ real Bengaluru incidents predicts the median and 90th-percentile time to clear. |
-| **Deployment from the plan** | Officers are placed where the plan needs them (incident site, diversion starts, upstream splits, real turns), in numbers that scale with the traffic each post handles, and assigned from 54 traffic police stations with the Hungarian algorithm: the station responsible for the area leads, neighbours only fill the gap, and each post gets one station's team where possible. Every officer comes with a reason. |
+| **Deployment from the plan** | Officers are placed where the plan needs them (incident site, diversion starts, upstream splits, real turns), in numbers that scale with the traffic each post handles, and assigned from 54 traffic police stations with the Hungarian algorithm: the station responsible for the area leads and staffs the site and diversion points first, neighbours only fill the gap (usually at turns), and each post gets one station's team where possible. Every officer comes with a reason. |
 | **Live updates** | Incidents from the TomTom incident feed are imported automatically and pushed to every open browser over WebSockets. |
 | **Patrol routing** | Visiting order for several incidents: nearest-neighbour start, improved with 2-opt on real road travel times. |
 | **Simulation** | Scripts that build a SUMO model of a Bengaluru corridor, calibrate demand, inject incidents and compare four strategies with paired statistics. |
@@ -131,7 +131,7 @@ handles, assuming one officer can steer about 700 veh/h through a junction:
 | Incident site | 2, +1 for high priority, +1 to run the merge when over 600 veh/h still pass a blocked lane | full closure: 1 per closed lane; one lane blocked: 2 per direction (taper) |
 | Diversion start | 1 per 700 veh/h turned (1–3), +1 if the detours are already congested | closed lanes + 1 (or 1 when partly open), and a sign |
 | Upstream split | 1 per 700 veh/h sent away early (1–3) | 2 to channel the lane, and an advance warning sign |
-| Turns | the first turn of every local or upstream route carrying 100+ veh/h, then later turns with 300+ veh/h, at most 6 per direction; 1 per 700 veh/h (1–2) | – |
+| Turns | the first turn of a local or upstream route with 200+ veh/h, later turns with 300+ veh/h, at most 6 per direction; 1 per 700 veh/h (1–2); quieter turns get a sign | – |
 | Quieter turns | none | a diversion sign |
 
 A *turn* is what a navigation app would announce: a move onto a road with a

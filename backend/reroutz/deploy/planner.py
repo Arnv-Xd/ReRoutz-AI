@@ -21,12 +21,12 @@ every five seconds).
                      ceil(vehicles diverted / OFFICER_VPH), 1 to 3,
                      2 barricades to channel the lane, plus a warning sign.
   turn junctions     real turns on the local and upstream routes (onto a
-                     different road, not a bend or a name change). Every
-                     route carrying at least MIN_TURN_FLOW_VPH gets an
-                     officer at its first turn, where drivers leave a road
-                     they know. Later turns get an officer only when at
-                     least BUSY_TURN_VPH pass; quieter ones get a diversion
-                     sign. ceil(flow / OFFICER_VPH) officers, 1 to 2.
+                     different road, not a bend or a name change), on routes
+                     carrying at least MIN_TURN_FLOW_VPH. A route's first
+                     turn, where drivers leave a road they know, gets an
+                     officer from FIRST_TURN_VPH; later turns from
+                     BUSY_TURN_VPH. Quieter turns get a diversion sign.
+                     ceil(flow / OFFICER_VPH) officers, 1 to 2.
                      At most MAX_TURN_POSTS staffed turns per direction.
 
 The numbers are rules, not a trained model: there is no historical record of
@@ -45,9 +45,11 @@ Officers are then sent from police stations by solving an assignment problem
 (Hungarian algorithm) on travel time over the road graph. The station whose
 area the incident is in leads: officers from any other station cost an extra
 OTHER_STATION_PENALTY_S, so neighbours are only called in when the home
-station runs out of officers (or can't reach a post at all). Each post is then
-staffed by one station where possible, so a team shares an inspector and a
-radio channel.
+station runs out of officers (or can't reach a post at all). The penalty is
+larger at the posts that run the diversion (site, diversion points) than at
+turns, so the home station's officers go there first and helpers take the
+turns. Each post is then staffed by one station where possible, so a team
+shares an inspector and a radio channel.
 """
 
 from __future__ import annotations
@@ -68,14 +70,17 @@ from .stations import Station
 OFFICER_VPH = 700
 BUSY_MERGE_VPH = 600
 MIN_TURN_FLOW_VPH = 100
+FIRST_TURN_VPH = 200        # ~3 vehicles a minute: fewer than that, a sign does the job
 BUSY_TURN_VPH = 300
 MAX_TURN_POSTS = 6
 CONGESTED_VC = 1.0
 MAX_RESPONSE_S = 45 * 60
 LONG_INCIDENT_MIN = 240
 # a few minutes of driving matter less than one chain of command: officers from a station
-# other than the incident's own count as this much slower
-OTHER_STATION_PENALTY_S = 15 * 60
+# other than the incident's own count as this much slower. More at the posts that run the
+# diversion, so the home station staffs those first and helpers take the turns.
+CORE_POSTS = ("incident", "diversion_start", "upstream_split")
+OTHER_STATION_PENALTY_S = {"core": 30 * 60, "turn": 5 * 60}
 
 # clearance-aware decisions
 SETUP_MIN = 5                       # minutes to put out barricades and signs once there
@@ -235,7 +240,8 @@ def _turns(posts: _Posts, detours: List[dict], limit: int) -> int:
         if node in posts.by_node:
             continue
         flow = flow_at[node]
-        if added < limit and (node in first or flow >= BUSY_TURN_VPH):
+        busy = flow >= (FIRST_TURN_VPH if node in first else BUSY_TURN_VPH)
+        if added < limit and busy:
             n = officers_for(flow, high=2)
             posts.add("turn", node, n, 0, [f"{officers_word(n)} to direct drivers onto {onto[node]} ({about(flow)})"],
                       depends_on=splits[node])
@@ -289,9 +295,11 @@ def assign_officers(store: GraphStore, points: List[ControlPoint], stations: Seq
     """Send officers from stations to control points.
 
     Hungarian algorithm on travel time, plus OTHER_STATION_PENALTY_S for every
-    officer who isn't from the `home` station: the home station staffs all it
-    can, neighbours fill the gap. Then a post whose officers still come from
-    two stations is handed to one station that can staff all of it, if any can.
+    officer who isn't from the `home` station (more at core posts than at
+    turns): the home station staffs the site and diversion points first, then
+    what it can of the rest, and neighbours fill the gap. Then a post whose
+    officers still come from two stations is handed to one station that can
+    staff all of it, if any can.
     """
     slots = [(i, p) for i, p in enumerate(points) for _ in range(p.officers)]
     lead = stations[home].name if home is not None and stations else None
@@ -309,11 +317,12 @@ def assign_officers(store: GraphStore, points: List[ControlPoint], stations: Seq
     officers = [j for j, s in enumerate(stations) for _ in range(s.officers_available)]
     big = 1e7
     cost = np.full((len(slots), len(officers)), big)
-    for r, (i, _) in enumerate(slots):
+    for r, (i, p) in enumerate(slots):
+        penalty = OTHER_STATION_PENALTY_S["core" if any(k in p.kind for k in CORE_POSTS) else "turn"]
         for c, j in enumerate(officers):
             t = travel(i, j)
             if t is not None:
-                cost[r, c] = t + (0.0 if home is None or j == home else OTHER_STATION_PENALTY_S)
+                cost[r, c] = t + (0.0 if home is None or j == home else penalty)
 
     rows, cols = linear_sum_assignment(cost)
     team: Dict[int, Dict[int, int]] = {}            # post -> {station: officers}

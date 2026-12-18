@@ -230,8 +230,9 @@ function Details({ diversion, clearance, deployment, impact }) {
         )}
         <p>
           Officers: about one per 700 vehicles an hour at each post; a turn gets an officer only where drivers change
-          road, quieter turns get a sign. Officers come from the station responsible for the area first; other
-          stations only help when it runs short, and each post gets one station's team where possible. Station
+          road and at least 200 vehicles an hour turn (300 after a route's first turn), quieter turns get a sign. Officers come from the station responsible for the area first, and it covers the
+          incident site and diversion points before turns; other stations only help when it runs short, and each
+          post gets one station's team where possible. Station
           positions are approximate (centre of each station's area).
         </p>
         <p>
