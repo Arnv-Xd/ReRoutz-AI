@@ -142,12 +142,40 @@ def test_nearest_station_is_sent(store):
     assert [a["station"] for a in post.assigned] == ["Near"]
 
 
-def test_station_capacity_spills_over(store):
+def test_a_post_gets_one_team_when_a_station_can_staff_it(store):
+    # Near has 1 officer, Far has 6: the cheapest mix is 1 + 2, but one team of 3 from Far is better
     post = ControlPoint("incident", store.nearest_node(*latlon(0, 0)), *latlon(0, 0), officers=3, barricades=0)
     near, far = station("Near", (0, 1), officers=1), station("Far", (4, 4))
     assign_officers(store, [post], [near, far])
-    sent = {a["station"]: a["officers"] for a in post.assigned}
-    assert sent == {"Near": 1, "Far": 2}
+    assert {a["station"]: a["officers"] for a in post.assigned} == {"Far": 3}
+
+
+def test_spills_over_when_no_station_has_enough(store):
+    post = ControlPoint("incident", store.nearest_node(*latlon(0, 0)), *latlon(0, 0), officers=8, barricades=0)
+    near, far = station("Near", (0, 1)), station("Far", (4, 4))
+    summary = assign_officers(store, [post], [near, far], home=0)
+    assert {a["station"]: a["officers"] for a in post.assigned} == {"Near": 6, "Far": 2}
+    assert summary["lead_station"] == "Near" and summary["lead_officers"] == 6
+    assert summary["support_stations"] == [{"station": "Far", "officers": 2}]
+
+
+def test_home_station_leads_even_if_a_neighbour_is_a_little_closer(store):
+    posts = [ControlPoint("incident", store.nearest_node(*latlon(0, 0)), *latlon(0, 0), officers=3, barricades=0),
+             ControlPoint("turn", store.nearest_node(*latlon(1, 0)), *latlon(1, 0), officers=1, barricades=0)]
+    home, other = station("Home", (0, 2)), station("Other", (0, 1))
+    summary = assign_officers(store, posts, [home, other], home=0)
+    assert all(a["station"] == "Home" for p in posts for a in p.assigned)
+    assert summary["lead_officers"] == 4 and summary["support_stations"] == []
+    # without a home station, the nearer one is sent
+    assign_officers(store, posts, [home, other])
+    assert posts[0].assigned[0]["station"] == "Other"
+
+
+def test_home_station_is_the_nearest_area_centre(store):
+    from reroutz.deploy.planner import home_station
+    stations = [station("A", (0, 0)), station("B", (4, 4))]
+    assert home_station(store, stations, *latlon(3, 3)) == 1
+    assert home_station(store, [], *latlon(3, 3)) is None
 
 
 def test_full_deployment_plan():
@@ -160,6 +188,8 @@ def test_full_deployment_plan():
     assert out["total_officers"] == sum(p["officers"] for p in out["control_points"])
     assert out["dispatch"]["unfilled"] == 0
     assert any("relief" in n for n in out["notes"])
+    assert out["dispatch"]["lead_station"] in {"B", "C"}        # the two centres nearest the incident
+    assert out["dispatch"]["lead_officers"] > 0
     for p in out["control_points"]:
         assert sum(a["officers"] for a in p["sent_from"]) == p["officers"]
         assert p["reasons"]

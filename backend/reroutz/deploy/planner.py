@@ -42,7 +42,12 @@ only make sense with it. A 20-minute breakdown doesn't get an upstream post
 shifts are needed.
 
 Officers are then sent from police stations by solving an assignment problem
-(Hungarian algorithm) that minimises total travel time on the road graph.
+(Hungarian algorithm) on travel time over the road graph. The station whose
+area the incident is in leads: officers from any other station cost an extra
+OTHER_STATION_PENALTY_S, so neighbours are only called in when the home
+station runs out of officers (or can't reach a post at all). Each post is then
+staffed by one station where possible, so a team shares an inspector and a
+radio channel.
 """
 
 from __future__ import annotations
@@ -68,6 +73,9 @@ MAX_TURN_POSTS = 6
 CONGESTED_VC = 1.0
 MAX_RESPONSE_S = 45 * 60
 LONG_INCIDENT_MIN = 240
+# a few minutes of driving matter less than one chain of command: officers from a station
+# other than the incident's own count as this much slower
+OTHER_STATION_PENALTY_S = 15 * 60
 
 # clearance-aware decisions
 SETUP_MIN = 5                       # minutes to put out barricades and signs once there
@@ -265,48 +273,97 @@ def travel_times_to(store: GraphStore, targets: Sequence[int], cutoff_s: float =
     return out
 
 
-def assign_officers(store: GraphStore, points: List[ControlPoint], stations: Sequence[Station]) -> dict:
-    """Send officers from stations to control points, minimising total travel time."""
+def home_station(store: GraphStore, stations: Sequence[Station], lat: float, lon: float) -> Optional[int]:
+    """Index of the station responsible for the incident: the one whose area centre is nearest.
+
+    Station positions are the centres of the areas they handled in the data
+    (see stations.py), so the nearest centre is the best stand-in for jurisdiction.
+    """
+    if not stations:
+        return None
+    return min(range(len(stations)), key=lambda j: store.distance_m(lat, lon, stations[j].lat, stations[j].lon))
+
+
+def assign_officers(store: GraphStore, points: List[ControlPoint], stations: Sequence[Station],
+                    home: Optional[int] = None) -> dict:
+    """Send officers from stations to control points.
+
+    Hungarian algorithm on travel time, plus OTHER_STATION_PENALTY_S for every
+    officer who isn't from the `home` station: the home station staffs all it
+    can, neighbours fill the gap. Then a post whose officers still come from
+    two stations is handed to one station that can staff all of it, if any can.
+    """
     slots = [(i, p) for i, p in enumerate(points) for _ in range(p.officers)]
+    lead = stations[home].name if home is not None and stations else None
     if not slots or not stations:
-        return {"assigned": 0, "unfilled": len(slots), "max_eta_min": None}
+        return {"assigned": 0, "unfilled": len(slots), "max_eta_min": None, "mean_eta_min": None,
+                "lead_station": lead, "lead_officers": 0, "support_stations": []}
 
     station_nodes = [store.nearest_node(s.lat, s.lon) for s in stations]
     times = travel_times_to(store, [p.node for p in points])
-    officers = [(j, s) for j, s in enumerate(stations) for _ in range(s.officers_available)]
 
+    def travel(i: int, j: int) -> Optional[float]:
+        """Seconds from station j to post i, None if it can't get there in MAX_RESPONSE_S."""
+        return times[points[i].node].get(station_nodes[j])
+
+    officers = [j for j, s in enumerate(stations) for _ in range(s.officers_available)]
     big = 1e7
     cost = np.full((len(slots), len(officers)), big)
-    for r, (_, p) in enumerate(slots):
-        reach = times[p.node]
-        for c, (j, _) in enumerate(officers):
-            t = reach.get(station_nodes[j])
+    for r, (i, _) in enumerate(slots):
+        for c, j in enumerate(officers):
+            t = travel(i, j)
             if t is not None:
-                cost[r, c] = t
+                cost[r, c] = t + (0.0 if home is None or j == home else OTHER_STATION_PENALTY_S)
 
     rows, cols = linear_sum_assignment(cost)
-    filled = 0
-    per_point: Dict[int, Dict[str, dict]] = {}
-    etas = []
+    team: Dict[int, Dict[int, int]] = {}            # post -> {station: officers}
     for r, c in zip(rows, cols):
         if cost[r, c] >= big:
             continue
-        i, _ = slots[r]
-        j, station = officers[c]
-        entry = per_point.setdefault(i, {}).setdefault(station.name, {"station": station.name, "officers": 0, "eta_min": 0.0})
-        entry["officers"] += 1
-        minutes = float(cost[r, c]) / 60.0
-        entry["eta_min"] = round(max(entry["eta_min"], minutes), 1)
-        etas.append(minutes)
-        filled += 1
+        crew = team.setdefault(slots[r][0], {})
+        crew[officers[c]] = crew.get(officers[c], 0) + 1
 
+    # one team per post: a post split between stations goes to one station that has enough
+    # officers left, the home station first, otherwise the nearest
+    spare = [s.officers_available for s in stations]
+    for crew in team.values():
+        for j, n in crew.items():
+            spare[j] -= n
+    for i, crew in team.items():
+        if len(crew) < 2:
+            continue
+        need = sum(crew.values())
+        able = [j for j in range(len(stations)) if travel(i, j) is not None and spare[j] + crew.get(j, 0) >= need]
+        if not able:
+            continue
+        best = min(able, key=lambda j: (j != home, travel(i, j)))
+        for j, n in crew.items():
+            spare[j] += n
+        spare[best] -= need
+        team[i] = {best: need}
+
+    etas: List[float] = []
+    by_station: Dict[int, int] = {}
     for i, p in enumerate(points):
-        p.assigned = sorted(per_point.get(i, {}).values(), key=lambda e: e["eta_min"])
+        crew = team.get(i, {})
+        p.assigned = sorted(
+            ({"station": stations[j].name, "officers": n, "eta_min": round(travel(i, j) / 60.0, 1)} for j, n in crew.items()),
+            key=lambda e: e["eta_min"],
+        )
+        for j, n in crew.items():
+            etas += [travel(i, j) / 60.0] * n
+            by_station[j] = by_station.get(j, 0) + n
     return {
-        "assigned": filled,
-        "unfilled": len(slots) - filled,
+        "assigned": len(etas),
+        "unfilled": len(slots) - len(etas),
         "max_eta_min": round(max(etas), 1) if etas else None,
         "mean_eta_min": round(float(np.mean(etas)), 1) if etas else None,
+        "lead_station": lead,
+        "lead_officers": by_station.get(home, 0) if home is not None else 0,
+        "support_stations": sorted(
+            ({"station": stations[j].name, "officers": n} for j, n in by_station.items() if j != home),
+            key=lambda e: -e["officers"],
+        ),
     }
 
 
@@ -382,7 +439,8 @@ def plan_deployment(store: GraphStore, diversion_plan: dict, stations: Sequence[
         return {"status": "error", "message": "Deployment needs a successful diversion plan."}
 
     points = control_points(store, diversion_plan, priority)
-    summary = assign_officers(store, points, stations)
+    home = home_station(store, stations, diversion_plan["incident"]["lat"], diversion_plan["incident"]["lon"])
+    summary = assign_officers(store, points, stations, home)
 
     curve = SurvivalCurve(clearance["survival_curve"]) if clearance and clearance.get("survival_curve") else None
     skipped: List[ControlPoint] = []
@@ -391,7 +449,7 @@ def plan_deployment(store: GraphStore, diversion_plan: dict, stations: Sequence[
         if skipped:
             for p in points:
                 p.assigned = []
-            summary = assign_officers(store, points, stations)
+            summary = assign_officers(store, points, stations, home)
         for p in points:
             ready = _ready_minutes(p)
             if ready is not None and p.officers:

@@ -36,7 +36,7 @@ It is a planning tool for a traffic control room: it suggests, a person decides.
 | **Comparison built in** | Every plan is compared with "everyone takes the shortest detour" and with "drivers choose for themselves", in added vehicle-hours. |
 | **Live traffic** | TomTom Traffic Flow speeds per road (free tier), cached, budgeted and with a circuit breaker. Without a key it runs on a clearly labelled simulated traffic model. |
 | **Clearance-time prediction** | A survival model trained on 8,000+ real Bengaluru incidents predicts the median and 90th-percentile time to clear. |
-| **Deployment from the plan** | Officers are placed where the plan needs them (incident site, diversion starts, upstream splits, real turns), in numbers that scale with the traffic each post handles, and assigned from 54 traffic police stations with the Hungarian algorithm. Every officer comes with a reason. |
+| **Deployment from the plan** | Officers are placed where the plan needs them (incident site, diversion starts, upstream splits, real turns), in numbers that scale with the traffic each post handles, and assigned from 54 traffic police stations with the Hungarian algorithm: the station responsible for the area leads, neighbours only fill the gap, and each post gets one station's team where possible. Every officer comes with a reason. |
 | **Live updates** | Incidents from the TomTom incident feed are imported automatically and pushed to every open browser over WebSockets. |
 | **Patrol routing** | Visiting order for several incidents: nearest-neighbour start, improved with 2-opt on real road travel times. |
 | **Simulation** | Scripts that build a SUMO model of a Bengaluru corridor, calibrate demand, inject incidents and compare four strategies with paired statistics. |

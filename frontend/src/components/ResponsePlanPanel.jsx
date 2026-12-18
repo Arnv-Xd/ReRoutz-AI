@@ -230,7 +230,9 @@ function Details({ diversion, clearance, deployment, impact }) {
         )}
         <p>
           Officers: about one per 700 vehicles an hour at each post; a turn gets an officer only where drivers change
-          road, quieter turns get a sign. Station positions are approximate (centre of each station's area).
+          road, quieter turns get a sign. Officers come from the station responsible for the area first; other
+          stations only help when it runs short, and each post gets one station's team where possible. Station
+          positions are approximate (centre of each station's area).
         </p>
         <p>
           Traffic: {diversion.traffic_source}. Worked out in {diversion.compute_ms} ms
@@ -325,6 +327,17 @@ export default function ResponsePlanPanel({ plan, onClear }) {
 
       {deployment?.status === "success" && (
         <Section title="Who goes where">
+          {deployment.dispatch?.lead_station && deployment.dispatch.lead_officers > 0 && (
+            <p className="text-[11px] text-slate-700">
+              Led by <strong>{deployment.dispatch.lead_station}</strong> ({plural(deployment.dispatch.lead_officers, "officer")}),
+              the station for this area
+              {deployment.dispatch.support_stations?.length > 0 &&
+                `; help from ${deployment.dispatch.support_stations
+                  .map((s) => `${s.station} (${s.officers})`)
+                  .join(", ")} because it doesn't have enough free officers`}
+              .
+            </p>
+          )}
           {staffed.map((p, i) => (
             <Post key={i} p={p} />
           ))}
